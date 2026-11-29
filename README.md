@@ -39,11 +39,12 @@ Set `mode` in `floax.conf` (or `HERDR_FLOAX_MODE`):
 ### Popup mode
 
 - **Hiding:** a herdr popup receives every key, including herdr's prefix, so
-  herdr never sees your toggle binding while the popup is open. Floax handles
-  it instead: it reads `keys.prefix` (one key or a list) and your
-  `herdr-floax.toggle` binding from `~/.config/herdr/config.toml`, and hides
-  the popup when you press that binding. Every other key, including other
-  prefix combinations, reaches the shell unchanged. This works whether the
+  herdr never sees your Floax bindings while the popup is open. Floax handles
+  them instead: it reads `keys.prefix` (one key or a list) and your
+  `herdr-floax.toggle` and `herdr-floax.instances` bindings from
+  `~/.config/herdr/config.toml`. The toggle binding hides the popup; the
+  instances binding hides it and opens the picker. Every other key, including
+  other prefix combinations, reaches the shell unchanged. This works whether the
   app inside uses legacy keys, the kitty keyboard protocol, or
   modifyOtherKeys. The backend's own detach key (`Ctrl-\` for dtach and
   abduco, `C-b d` for tmux) also hides it.
@@ -54,14 +55,14 @@ Set `mode` in `floax.conf` (or `HERDR_FLOAX_MODE`):
   kitty keyboard protocol. The binding is read when the popup opens; after
   changing it, hide and reopen the popup.
 - **Pastes:** a bracketed paste goes to the shell verbatim, even if it
-  contains your toggle binding. Herdr brackets a paste only once the app
-  inside has asked for it. dtach and abduco do not replay that request on
-  reattach, so right after reopening, until the shell draws its next prompt,
-  a pasted toggle binding still hides the popup, as it would trigger herdr's
-  own bindings outside the popup.
+  contains your toggle or instances binding. Herdr brackets a paste only once
+  the app inside has asked for it. dtach and abduco do not replay that request
+  on reattach, so right after reopening, until the shell draws its next
+  prompt, a pasted binding still acts (hiding the popup, or opening the
+  picker), as it would trigger herdr's own bindings outside the popup.
 - **Remote:** with `herdr --remote` and local keybindings (the default),
   Floax reads the server's `config.toml`, so it matches the server's toggle
-  binding, not your local one.
+  and instances bindings, not your local ones.
 - **One popup per server:** herdr allows one popup at a time. Switching
   workspaces hides it, and focusing its workspace again shows it. Toggling in
   another workspace closes the hidden Floax popup (its shell keeps running)
@@ -72,7 +73,14 @@ Set `mode` in `floax.conf` (or `HERDR_FLOAX_MODE`):
   and takes input from each of them.
 - **Picker:** a popup has no pane, so the picker marks a session `open` while
   its popup exists, even hidden. Selecting it focuses that workspace, which
-  shows the popup; selecting a detached session opens its popup there.
+  shows the popup; selecting a detached session opens its popup there. A
+  session's existing view is reused whichever mode is set, so a split view
+  left from split mode or Floax 0.4 is focused rather than duplicated.
+- **Leftover split view:** in popup mode, toggling from inside that split view
+  dismisses it. Toggling from elsewhere opens the popup, then closes the split
+  view; its shell keeps running in its detached session. A split view running
+  a plain shell (no `dtach`, `abduco`, or `tmux`) keeps toggling as a split,
+  since closing it would end the shell.
 
 ## How it works
 
@@ -83,6 +91,8 @@ In split mode, pressing the key toggles one floating pane per workspace:
   [Limitations](#limitations)) hosting your login shell, over a dimmed backdrop
 - **focused on it** → dismisses it (closes the pane; the shell session survives)
 - **exists but you focused away** → reveals + re-maximizes it
+- **a Floax popup is open in this workspace** (left from popup mode) →
+  dismisses it, whichever mode is set
 
 Under the hood the pane runs a small Rust TUI (`ratatui` + `portable-pty` +
 `vt100`) that draws the floating box and embeds a real shell PTY inside it —

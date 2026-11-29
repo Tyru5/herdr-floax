@@ -4,8 +4,8 @@
 //!
 //! - Popup (Herdr 0.7.4+, the default when available): Herdr's native
 //!   session-modal popup floats over the live workspace. `popup.rs` hosts the
-//!   shell there and handles the toggle key itself, because a popup receives
-//!   every key, including Herdr's prefix.
+//!   shell there and handles the toggle and instances keys itself, because a
+//!   popup receives every key, including Herdr's prefix.
 //! - Split (older Herdr, or `mode = split`): one persistent Herdr pane, opened
 //!   as a zoomed split by the toggle action, draws a centered, sized box
 //!   hosting the shell PTY. Herdr's `overlay`/`zoomed` placements are torn
@@ -94,7 +94,9 @@ fn main() -> std::io::Result<()> {
             return instances::toggle().inspect_err(|e| instances::notify(&e.to_string()))
         }
         Some("--popup") => return popup::run(),
-        Some("--instances-open") => return instances::open_picker(),
+        Some("--instances-open") => {
+            return instances::open_picker().inspect_err(|e| instances::notify(&e.to_string()))
+        }
         Some("--instances") => return instances::picker(),
         Some("--finish-navigation") => {
             let target = std::env::args()

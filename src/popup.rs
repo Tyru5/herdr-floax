@@ -1,11 +1,12 @@
 //! Popup mode: hosts the floating shell in Herdr's native session-modal popup
 //! (Herdr 0.7.4+), which floats over the live workspace.
 //!
-//! A popup receives every key, including Herdr's prefix, so the toggle
-//! binding never reaches Herdr while the popup is open. This host forwards
-//! bytes both ways and watches for the toggle binding itself, read from
-//! Herdr's config. Seeing it, the host exits, which closes the popup; the
-//! detached session (dtach/abduco/tmux) keeps the shell running.
+//! A popup receives every key, including Herdr's prefix, so Floax's bindings
+//! never reach Herdr while the popup is open. This host forwards bytes both
+//! ways and watches for the toggle and instances bindings itself, read from
+//! Herdr's config. Seeing one, the host exits, which closes the popup (the
+//! instances binding also opens the picker); the detached session
+//! (dtach/abduco/tmux) keeps the shell running.
 //!
 //! Keys arrive in whatever encoding the app inside requested: legacy bytes,
 //! kitty keyboard protocol (`CSI 98;5u`), or xterm modifyOtherKeys
@@ -157,9 +158,19 @@ fn parse_chord(text: &str) -> Option<Chord> {
     Some(Chord::new(key, mods))
 }
 
-/// Key sequences that hide the popup: each `herdr-floax.toggle` binding,
-/// expanded once per configured prefix key.
-fn triggers(config: &toml::Table) -> Vec<Vec<Chord>> {
+/// What a completed key sequence does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Action {
+    /// `herdr-floax.toggle`: hide the popup.
+    Hide,
+    /// `herdr-floax.instances`: hide the popup and open the picker, as the
+    /// binding does outside the popup.
+    Picker,
+}
+
+/// Key sequences the host acts on: each `herdr-floax.toggle` and
+/// `herdr-floax.instances` binding, expanded once per configured prefix key.
+fn triggers(config: &toml::Table) -> Vec<(Action, Vec<Chord>)> {
     let keys = config.get("keys");
     let strings = |value: Option<&toml::Value>| -> Vec<String> {
         match value {
@@ -183,17 +194,19 @@ fn triggers(config: &toml::Table) -> Vec<Vec<Chord>> {
         .unwrap_or_default();
     let mut found = Vec::new();
     for binding in bindings {
-        if binding.get("command").and_then(toml::Value::as_str) != Some("herdr-floax.toggle") {
-            continue;
-        }
+        let action = match binding.get("command").and_then(toml::Value::as_str) {
+            Some("herdr-floax.toggle") => Action::Hide,
+            Some("herdr-floax.instances") => Action::Picker,
+            _ => continue,
+        };
         for key in strings(binding.get("key")) {
             match key.trim().strip_prefix("prefix+") {
                 Some(rest) => {
                     if let Some(chord) = parse_chord(rest) {
-                        found.extend(prefixes.iter().map(|&p| vec![p, chord]));
+                        found.extend(prefixes.iter().map(|&p| (action, vec![p, chord])));
                     }
                 }
-                None => found.extend(parse_chord(&key).map(|c| vec![c])),
+                None => found.extend(parse_chord(&key).map(|c| (action, vec![c]))),
             }
         }
     }
@@ -371,7 +384,7 @@ fn decode_csi(params: &[u8], last: u8) -> Key {
 /// Forwards input to the shell, holding back a possible trigger's first key
 /// until the next key shows whether the sequence completes.
 struct Interceptor {
-    triggers: Vec<Vec<Chord>>,
+    triggers: Vec<(Action, Vec<Chord>)>,
     /// Triggers whose first key was just pressed.
     pending: Vec<usize>,
     held: Vec<u8>,
@@ -382,7 +395,7 @@ struct Interceptor {
 }
 
 impl Interceptor {
-    fn new(triggers: Vec<Vec<Chord>>) -> Self {
+    fn new(triggers: Vec<(Action, Vec<Chord>)>) -> Self {
         Self {
             triggers,
             pending: Vec::new(),
@@ -392,8 +405,8 @@ impl Interceptor {
         }
     }
 
-    /// Bytes to forward, or `None` when a trigger completed (hide).
-    fn feed(&mut self, input: &[u8]) -> Option<Vec<u8>> {
+    /// Bytes to forward, or the action of a trigger that completed.
+    fn feed(&mut self, input: &[u8]) -> Result<Vec<u8>, Action> {
         let mut data = std::mem::take(&mut self.carry);
         data.extend_from_slice(input);
         let mut out = Vec::with_capacity(data.len());
@@ -427,38 +440,35 @@ impl Interceptor {
             }
             let key = decode(token);
             if !self.pending.is_empty() {
-                match &key {
-                    Key::Input => {
-                        self.held.extend_from_slice(token);
-                        continue;
-                    }
-                    Key::Press(c)
-                        if self
-                            .pending
-                            .iter()
-                            .any(|&t| matches(c, &self.triggers[t][1])) =>
-                    {
-                        return None;
-                    }
-                    // Like Herdr's prefix mode, the next key ends the
-                    // sequence; it does not start another.
-                    _ => {
-                        self.flush(&mut out);
-                        out.extend_from_slice(token);
-                        continue;
+                if key == Key::Input {
+                    self.held.extend_from_slice(token);
+                    continue;
+                }
+                if let Key::Press(c) = &key {
+                    let second = |&&t: &&usize| matches(c, &self.triggers[t].1[1]);
+                    if let Some(&t) = self.pending.iter().find(second) {
+                        return Err(self.triggers[t].0);
                     }
                 }
+                // Like Herdr's prefix mode, the next key ends the sequence;
+                // it does not start another.
+                self.flush(&mut out);
+                out.extend_from_slice(token);
+                continue;
             }
             if let Key::Press(c) = &key {
-                if self
+                if let Some((action, _)) = self
                     .triggers
                     .iter()
-                    .any(|t| t.len() == 1 && matches(c, &t[0]))
+                    .find(|(_, t)| t.len() == 1 && matches(c, &t[0]))
                 {
-                    return None;
+                    return Err(*action);
                 }
                 self.pending = (0..self.triggers.len())
-                    .filter(|&t| self.triggers[t].len() == 2 && matches(c, &self.triggers[t][0]))
+                    .filter(|&t| {
+                        let keys = &self.triggers[t].1;
+                        keys.len() == 2 && matches(c, &keys[0])
+                    })
                     .collect();
                 if !self.pending.is_empty() {
                     self.held.extend_from_slice(token);
@@ -467,7 +477,7 @@ impl Interceptor {
             }
             out.extend_from_slice(token);
         }
-        Some(out)
+        Ok(out)
     }
 
     fn flush(&mut self, out: &mut Vec<u8>) {
@@ -484,6 +494,34 @@ fn size() -> PtySize {
         pixel_width: 0,
         pixel_height: 0,
     }
+}
+
+/// Opens the picker as the `herdr-floax.instances` action would. It runs in
+/// its own OS session: Herdr may end this popup's session as it closes.
+fn open_picker_after_exit() {
+    if let Err(error) = spawn_picker() {
+        instances::notify(&format!("Could not open the Floax picker: {error}"));
+    }
+}
+
+fn spawn_picker() -> io::Result<()> {
+    use std::os::unix::process::CommandExt;
+    let mut command = std::process::Command::new(std::env::current_exe()?);
+    command
+        .arg("--instances-open")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    // SAFETY: setsid is async-signal-safe; no allocations or locks after fork.
+    unsafe {
+        command.pre_exec(|| {
+            if libc::setsid() == -1 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    command.spawn().map(drop)
 }
 
 pub fn run() -> io::Result<()> {
@@ -561,8 +599,13 @@ pub fn run() -> io::Result<()> {
             Ok(0) | Err(_) => break,
             Ok(n) => n,
         };
-        let Some(out) = interceptor.feed(&buf[..n]) else {
-            break;
+        let out = match interceptor.feed(&buf[..n]) {
+            Ok(out) => out,
+            Err(Action::Hide) => break,
+            Err(Action::Picker) => {
+                open_picker_after_exit();
+                break;
+            }
         };
         if writer
             .write_all(&out)
@@ -580,8 +623,17 @@ pub fn run() -> io::Result<()> {
 mod tests {
     use super::*;
 
+    fn interceptor(text: &str) -> Interceptor {
+        Interceptor::new(triggers(&toml::from_str(text).unwrap()))
+    }
+
+    /// The sequences that hide the popup.
     fn config(text: &str) -> Vec<Vec<Chord>> {
-        triggers(&toml::from_str(text).unwrap())
+        let all = triggers(&toml::from_str(text).unwrap());
+        all.into_iter()
+            .filter(|(action, _)| *action == Action::Hide)
+            .map(|(_, keys)| keys)
+            .collect()
     }
 
     fn toggle(key: &str) -> String {
@@ -590,7 +642,7 @@ mod tests {
 
     /// Whether `input` hides a popup bound to `key` (with the default prefix).
     fn hides(key: &str, input: &[u8]) -> bool {
-        Interceptor::new(config(&toggle(key))).feed(input).is_none()
+        interceptor(&toggle(key)).feed(input) == Err(Action::Hide)
     }
 
     #[test]
@@ -630,6 +682,27 @@ mod tests {
     }
 
     #[test]
+    fn instances_binding_opens_the_picker() {
+        let cfg = format!(
+            "[keys]\nprefix = ['ctrl+b', 'ctrl+a']\n{}\
+             [[keys.command]]\nkey = 'prefix+i'\ncommand = 'herdr-floax.instances'\n\
+             [[keys.command]]\nkey = 'prefix+w'\ncommand = 'other-plugin.action'\n",
+            toggle("prefix+f")
+        );
+        for input in [&b"\x02i"[..], b"\x01i", b"\x1b[98;5u\x1b[105u"] {
+            assert_eq!(
+                interceptor(&cfg).feed(input),
+                Err(Action::Picker),
+                "{input:?}"
+            );
+        }
+        assert_eq!(interceptor(&cfg).feed(b"\x02f"), Err(Action::Hide));
+        // Other plugins' bindings and unbound prefix keys reach the shell.
+        assert_eq!(interceptor(&cfg).feed(b"\x02w"), Ok(b"\x02w".to_vec()));
+        assert_eq!(interceptor(&cfg).feed(b"i"), Ok(b"i".to_vec()));
+    }
+
+    #[test]
     fn hides_on_trigger_in_every_key_encoding() {
         for (encoding, input) in [
             ("legacy", &b"\x02f"[..]),
@@ -643,9 +716,9 @@ mod tests {
             assert!(hides("prefix+f", input), "{encoding}");
         }
         // The prefix and key can arrive in separate reads.
-        let mut split = Interceptor::new(config(&toggle("prefix+f")));
-        assert_eq!(split.feed(b"ls\x02"), Some(b"ls".to_vec()));
-        assert_eq!(split.feed(b"f"), None);
+        let mut split = interceptor(&toggle("prefix+f"));
+        assert_eq!(split.feed(b"ls\x02"), Ok(b"ls".to_vec()));
+        assert_eq!(split.feed(b"f"), Err(Action::Hide));
         // A shifted binding does not fire on the unshifted key, and vice versa.
         assert!(hides("prefix+shift+f", b"\x02F"));
         assert!(!hides("prefix+shift+f", b"\x02f"));
@@ -679,11 +752,11 @@ mod tests {
         assert!(!hides("prefix+plus", b"\x02\x1b[61;2u"));
         // Control-byte prefixes beyond the letters.
         for (prefix, byte) in [("ctrl+\\\\", 0x1c), ("ctrl+]", 0x1d), ("ctrl+_", 0x1f)] {
-            let cfg = config(&format!(
+            let mut i = interceptor(&format!(
                 "[keys]\nprefix = \"{prefix}\"\n{}",
                 toggle("prefix+f")
             ));
-            assert_eq!(Interceptor::new(cfg).feed(&[byte, b'f']), None, "{prefix}");
+            assert_eq!(i.feed(&[byte, b'f']), Err(Action::Hide), "{prefix}");
         }
     }
 
@@ -705,8 +778,8 @@ mod tests {
             input.push(b'f');
             assert!(hides("prefix+f", &input), "{what}");
             // Alone, it passes through and does not look like a key.
-            let mut i = Interceptor::new(config(&toggle("ctrl+g")));
-            assert_eq!(i.feed(report), Some(report.to_vec()), "{what}");
+            let mut i = interceptor(&toggle("ctrl+g"));
+            assert_eq!(i.feed(report), Ok(report.to_vec()), "{what}");
         }
         // Unterminated, ESC ] is Alt+].
         assert!(hides("prefix+alt+]", b"\x02\x1b]"));
@@ -714,22 +787,22 @@ mod tests {
 
     #[test]
     fn pastes_pass_through_verbatim() {
-        let mut i = Interceptor::new(config(&toggle("prefix+f")));
+        let mut i = interceptor(&toggle("prefix+f"));
         let paste = b"\x1b[200~echo \x02f \x1b]x \x1b[201~";
-        assert_eq!(i.feed(paste), Some(paste.to_vec()));
+        assert_eq!(i.feed(paste), Ok(paste.to_vec()));
         // The end marker can be split across reads.
         assert_eq!(
             i.feed(b"\x1b[200~a\x02f\x1b[20"),
-            Some(b"\x1b[200~a\x02f".to_vec())
+            Ok(b"\x1b[200~a\x02f".to_vec())
         );
-        assert_eq!(i.feed(b"1~"), Some(b"\x1b[201~".to_vec()));
+        assert_eq!(i.feed(b"1~"), Ok(b"\x1b[201~".to_vec()));
         // After the paste, the trigger works again.
-        assert_eq!(i.feed(b"\x02f"), None);
+        assert_eq!(i.feed(b"\x02f"), Err(Action::Hide));
     }
 
     #[test]
     fn other_input_passes_through_unchanged_and_in_order() {
-        let mut i = Interceptor::new(config(&toggle("prefix+f")));
+        let mut i = interceptor(&toggle("prefix+f"));
         // Prefix plus another key (tmux's own C-b d), Escape, arrows,
         // kitty-encoded Ctrl-C, Alt-x, and UTF-8.
         for input in [
@@ -740,16 +813,16 @@ mod tests {
             b"\x1bx",
             "héllo".as_bytes(),
         ] {
-            assert_eq!(i.feed(input), Some(input.to_vec()));
+            assert_eq!(i.feed(input), Ok(input.to_vec()));
         }
         // A doubled prefix forwards both, like Herdr's literal prefix.
-        assert_eq!(i.feed(b"\x02\x02"), Some(b"\x02\x02".to_vec()));
-        assert_eq!(i.feed(b"f"), Some(b"f".to_vec()));
+        assert_eq!(i.feed(b"\x02\x02"), Ok(b"\x02\x02".to_vec()));
+        assert_eq!(i.feed(b"f"), Ok(b"f".to_vec()));
         assert_eq!(
             i.feed(b"\x02\x1b[98;5:3u"),
-            Some(Vec::new()),
+            Ok(Vec::new()),
             "release keeps it held"
         );
-        assert_eq!(i.feed(b"x"), Some(b"\x02\x1b[98;5:3ux".to_vec()));
+        assert_eq!(i.feed(b"x"), Ok(b"\x02\x1b[98;5:3ux".to_vec()));
     }
 }

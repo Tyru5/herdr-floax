@@ -200,6 +200,15 @@ fn picker_keeps_selected_pane_fullscreen_after_teardown() {
         serde_json::from_slice::<Value>(&out.stdout).unwrap_or(Value::Null)["result"].clone()
     };
     api(&["plugin", "link", plugin.to_str().unwrap()]);
+    // This covers split views. On Herdr 0.7.4+, `auto` would open popups.
+    let config_dir = herdr()
+        .args(["plugin", "config-dir", "herdr-floax"])
+        .output()
+        .unwrap();
+    assert!(config_dir.status.success(), "{config_dir:?}");
+    let config_dir = std::path::PathBuf::from(String::from_utf8(config_dir.stdout).unwrap().trim());
+    fs::create_dir_all(&config_dir).unwrap();
+    fs::write(config_dir.join("floax.conf"), "mode = split\n").unwrap();
     let pair = native_pty_system()
         .openpty(PtySize {
             rows: 40,

@@ -652,23 +652,43 @@ pub fn toggle() -> io::Result<()> {
         Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(()),
         guard => guard?,
     };
+    // An open popup is dismissed in either mode. While it shows, its host
+    // handles the toggle key, so normally only the CLI reaches this.
+    if popup_workspace(&dir)?.as_deref() == Some(workspace.as_str()) {
+        return close_popup();
+    }
     let result = api(&["pane", "list", "--workspace", &workspace])?;
     let panes = array(&result, "panes")?;
+    let split = floating_panes(panes, &dir).into_iter().next();
+    // A plain shell lives only as long as its view, so a split view hosting
+    // one keeps working as a split; a popup could not take over its session.
+    let plain = split.is_some()
+        && read_record::<Record>(&dir.join(format!("session-{}.json", key(&workspace))))?
+            .is_some_and(|(record, locked)| locked && record.backend == "plain");
     let cfg = Config::load();
-    if use_popup(&cfg) {
-        // While the popup shows, its host handles the toggle key, so this
-        // normally runs with no popup here. The CLI can still invoke it.
-        if popup_workspace(&dir)?.as_deref() == Some(workspace.as_str()) {
-            return close_popup();
+    if !plain && use_popup(&cfg) {
+        // A split view left by split mode or Floax 0.4 becomes a popup. When
+        // invoked from it, closing it is the dismissal.
+        if let Some(pane) = &split {
+            let id = text(pane, "pane_id")?;
+            if current["pane"]["pane_id"] == pane["pane_id"] {
+                return api(&["plugin", "pane", "close", id]).map(drop);
+            }
         }
         let cwd = panes
             .iter()
             .find(|p| p["focused"] == true)
             .and_then(|p| p["cwd"].as_str())
             .unwrap_or("");
-        return show_popup(&cfg, &dir, &workspace, cwd, None);
+        show_popup(&cfg, &dir, &workspace, cwd, None)?;
+        // Close the split view only once the popup has replaced it, so a
+        // failed open leaves it in place. Its session survives the close.
+        if let Some(pane) = &split {
+            api(&["plugin", "pane", "close", text(pane, "pane_id")?])?;
+        }
+        return Ok(());
     }
-    if let Some(pane) = floating_panes(panes, &dir).first() {
+    if let Some(pane) = &split {
         let id = text(pane, "pane_id")?;
         if pane["focused"] == true {
             api(&["plugin", "pane", "close", id])?;
@@ -757,39 +777,38 @@ fn navigate(instance: &Instance, window: Option<&Window>) -> io::Result<()> {
     let attach = window
         .filter(|w| w.session_name != fresh.session)
         .map(|w| w.session_id.as_str());
-    let cfg = Config::load();
-    if fresh.pane_id.is_none() && use_popup(&cfg) {
+    // An existing view, split pane or popup, is revealed whichever mode is
+    // configured; the mode only decides how a new view opens.
+    let target = if let Some(id) = fresh.pane_id.clone() {
+        id
+    } else {
         // Lock before leaving the picker's workspace, so a failure here
         // still shows in the picker.
         let dir = state_dir()?;
         let _guard = lock(&dir.join(format!("toggle-{}", key(&fresh.workspace_id))))?;
-        // A toggle could have opened or closed it while we were refreshing.
-        let open = popup_workspace(&dir)?.as_deref() == Some(fresh.workspace_id.as_str());
-        // A popup shows only in the workspace active when it opened. An open
-        // Floax popup reappears when its workspace is focused again.
-        api(&["workspace", "focus", &fresh.workspace_id])?;
-        if !open {
-            if let Err(error) = show_popup(&cfg, &dir, &fresh.workspace_id, &fresh.cwd, attach) {
-                // Return to the picker so the error is visible.
-                if let Ok(origin) = std::env::var("HERDR_WORKSPACE_ID") {
-                    let _ = api(&["workspace", "focus", &origin]);
-                }
-                return Err(error);
-            }
-        }
-        // The picker exits next, which closes its split under the popup.
-        return Ok(());
-    }
-    let target = if let Some(id) = fresh.pane_id.clone() {
-        id
-    } else {
-        let dir = state_dir()?;
-        let _guard = lock(&dir.join(format!("toggle-{}", key(&fresh.workspace_id))))?;
-        // A toggle could have opened a view while we were refreshing.
+        // A toggle could have opened or closed a view while we were refreshing.
         let result = api(&["pane", "list", "--workspace", &fresh.workspace_id])?;
         let panes = array(&result, "panes")?;
+        let popup = popup_workspace(&dir)?.as_deref() == Some(fresh.workspace_id.as_str());
+        let cfg = Config::load();
         if let Some(pane) = floating_panes(panes, &dir).first() {
             text(pane, "pane_id")?.into()
+        } else if popup || use_popup(&cfg) {
+            // A popup shows only in the workspace active when it opened. An
+            // open Floax popup reappears when its workspace is focused again.
+            api(&["workspace", "focus", &fresh.workspace_id])?;
+            if !popup {
+                if let Err(error) = show_popup(&cfg, &dir, &fresh.workspace_id, &fresh.cwd, attach)
+                {
+                    // Return to the picker so the error is visible.
+                    if let Ok(origin) = std::env::var("HERDR_WORKSPACE_ID") {
+                        let _ = api(&["workspace", "focus", &origin]);
+                    }
+                    return Err(error);
+                }
+            }
+            // The picker exits next, which closes its split under the popup.
+            return Ok(());
         } else {
             let target = panes
                 .first()

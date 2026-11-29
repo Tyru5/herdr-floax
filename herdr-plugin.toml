@@ -8,7 +8,8 @@
 # Two display modes (floax.conf `mode`):
 # - popup (Herdr 0.7.4+, the `auto` default there): Herdr's native popup
 #   floats over the live workspace. A popup receives every key, including
-#   Herdr's prefix, so the popup host handles the toggle binding itself.
+#   Herdr's prefix, so the popup host handles the toggle and instances
+#   bindings itself.
 # - split (older Herdr): the pane runs a small Rust TUI that draws a centered,
 #   sized box hosting the shell PTY. Its backdrop is a solid fill, NOT the
 #   user's live panes; see README.md "Limitations".
