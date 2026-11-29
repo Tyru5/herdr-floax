@@ -5,18 +5,22 @@
 //! Pane ownership is recorded separately and validated against Herdr's panes.
 
 use std::fs::{self, File, OpenOptions, TryLockError};
-use std::io::{self, Read, Write};
+use std::io::{self, BufRead, Read, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::Duration;
 
 use ratatui::crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 use ratatui::prelude::*;
 use ratatui::widgets::{Block, List, ListItem, ListState, Paragraph};
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+use crate::config::{Config, Mode};
 use crate::io_err;
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -26,11 +30,20 @@ struct Record {
     backend: String,
 }
 
+/// Published by the popup host while it runs (see `claim_popup`).
+#[derive(Debug, Deserialize, Serialize)]
+struct PopupRecord {
+    workspace_id: String,
+}
+
 #[derive(Clone, Debug)]
 struct Instance {
     workspace_id: String,
     workspace_label: String,
+    /// Split-mode view pane.
     pane_id: Option<String>,
+    /// A popup-mode view is open, possibly hidden in its workspace.
+    popup: bool,
     cwd: String,
     backend: String,
     workspace_exists: bool,
@@ -94,22 +107,23 @@ pub fn session_key() -> io::Result<String> {
 pub fn session_backend() -> io::Result<String> {
     let workspace = std::env::var("HERDR_WORKSPACE_ID").map_err(io_err)?;
     let dir = state_dir()?;
-    let backend = match read_record(&dir.join(format!("session-{}.json", key(&workspace))))? {
-        Some((record, true)) => record.backend,
-        // The first shell exited, but other tmux windows keep the session up.
-        Some((record, false))
-            if record.backend == "tmux"
-                && tmux(&[
-                    "has-session",
-                    "-t",
-                    &format!("={}", session_name(&dir, &workspace)),
-                ])
-                .is_some() =>
-        {
-            record.backend
-        }
-        _ => String::new(),
-    };
+    let backend =
+        match read_record::<Record>(&dir.join(format!("session-{}.json", key(&workspace))))? {
+            Some((record, true)) => record.backend,
+            // The first shell exited, but other tmux windows keep the session up.
+            Some((record, false))
+                if record.backend == "tmux"
+                    && tmux(&[
+                        "has-session",
+                        "-t",
+                        &format!("={}", session_name(&dir, &workspace)),
+                    ])
+                    .is_some() =>
+            {
+                record.backend
+            }
+            _ => String::new(),
+        };
     Ok(backend)
 }
 
@@ -204,7 +218,14 @@ fn lock(path: &Path) -> io::Result<File> {
         .truncate(false)
         .mode(0o600)
         .open(path)?;
-    file.try_lock().map_err(io_err)?;
+    // Keep WouldBlock recognizable: a concurrent toggle is not a failure.
+    file.try_lock().map_err(|error| match error {
+        TryLockError::WouldBlock => io::Error::new(
+            io::ErrorKind::WouldBlock,
+            "Another Floax action is running for this workspace. Try again.",
+        ),
+        TryLockError::Error(error) => error,
+    })?;
     Ok(file)
 }
 
@@ -227,23 +248,189 @@ pub fn session_shell(backend: &str) -> io::Result<()> {
     std::process::exit(status.code().unwrap_or(1));
 }
 
-fn api(args: &[&str]) -> io::Result<Value> {
-    let bin = std::env::var("HERDR_BIN_PATH").unwrap_or_else(|_| "herdr".into());
-    let out = Command::new(bin).args(args).output()?;
-    let value: Value = serde_json::from_slice(&out.stdout).map_err(|error| {
+fn herdr_bin() -> String {
+    std::env::var("HERDR_BIN_PATH").unwrap_or_else(|_| "herdr".into())
+}
+
+/// Runs a Herdr CLI command. The inner `Err` is Herdr's error object, for
+/// callers that handle specific error codes.
+fn call(args: &[&str]) -> io::Result<Result<Value, Value>> {
+    let out = Command::new(herdr_bin()).args(args).output()?;
+    // Herdr prints results to stdout and errors to stderr, both as JSON.
+    let json = if out.status.success() {
+        &out.stdout
+    } else {
+        &out.stderr
+    };
+    let value: Value = serde_json::from_slice(json).map_err(|error| {
         io_err(format!(
             "Herdr {}: {error}: {}",
             args.join(" "),
             String::from_utf8_lossy(&out.stderr)
         ))
     })?;
-    if !out.status.success() || value.get("error").is_some() {
+    if let Some(error) = value.get("error") {
+        return Ok(Err(error.clone()));
+    }
+    if !out.status.success() {
         return Err(io_err(format!("Herdr {}: {}", args.join(" "), value)));
     }
     value
         .get("result")
         .cloned()
+        .map(Ok)
         .ok_or_else(|| io_err("Herdr response has no result"))
+}
+
+fn api(args: &[&str]) -> io::Result<Value> {
+    call(args)?.map_err(|error| io_err(format!("Herdr {}: {error}", args.join(" "))))
+}
+
+/// Shows a Herdr toast. Best effort: it reports another failure.
+pub fn notify(message: &str) {
+    let _ = api(&["notification", "show", "herdr-floax", "--body", message]);
+}
+
+/// `(major, minor, patch)` from `herdr --version` output such as
+/// `herdr 0.9.5` or `herdr 0.9.6-preview.1`.
+fn parse_version(text: &str) -> Option<(u32, u32, u32)> {
+    let version = text.split_whitespace().nth(1)?;
+    let mut parts = version.split(['-', '+']).next()?.split('.');
+    let mut next = || parts.next()?.parse().ok();
+    Some((next()?, next()?, next()?))
+}
+
+/// Whether views open as Herdr popups. `auto` uses popups from Herdr 0.7.4,
+/// which added them.
+fn use_popup(cfg: &Config) -> bool {
+    match cfg.mode {
+        Mode::Popup => true,
+        Mode::Split => false,
+        Mode::Auto => Command::new(herdr_bin())
+            .arg("--version")
+            .output()
+            .ok()
+            .and_then(|out| parse_version(&String::from_utf8_lossy(&out.stdout)))
+            .is_some_and(|version| version >= (0, 7, 4)),
+    }
+}
+
+/// Held by the popup host for its lifetime. While locked, a Floax popup is
+/// open (possibly hidden in its workspace), so a busy popup slot is ours.
+pub fn claim_popup(workspace: &str) -> io::Result<File> {
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(state_dir()?.join("popup.json"))?;
+    // Block rather than fail: a popup closed to make room for this one may
+    // still be exiting.
+    file.lock()?;
+    file.set_len(0)?;
+    (&file).write_all(
+        serde_json::to_string(&PopupRecord {
+            workspace_id: workspace.into(),
+        })?
+        .as_bytes(),
+    )?;
+    Ok(file)
+}
+
+/// The workspace whose Floax popup is open, if any.
+fn popup_workspace(dir: &Path) -> io::Result<Option<String>> {
+    Ok(match read_record::<PopupRecord>(&dir.join("popup.json"))? {
+        Some((record, true)) => Some(record.workspace_id),
+        _ => None,
+    })
+}
+
+/// Closes the open popup. Herdr's CLI has no command for `popup.close`.
+fn close_popup() -> io::Result<()> {
+    let socket = std::env::var("HERDR_SOCKET_PATH").map_err(io_err)?;
+    let mut stream = UnixStream::connect(socket)?;
+    stream.write_all(b"{\"id\":\"herdr-floax\",\"method\":\"popup.close\",\"params\":{}}\n")?;
+    let mut line = String::new();
+    io::BufReader::new(stream).read_line(&mut line)?;
+    let response: Value = serde_json::from_str(&line).map_err(io_err)?;
+    match response.get("error") {
+        None => Ok(()),
+        Some(error) if error["code"] == "popup_not_open" => Ok(()),
+        Some(error) => Err(io_err(format!("Herdr popup.close: {error}"))),
+    }
+}
+
+/// Opens the Floax popup for `workspace`, which must be the focused
+/// workspace: Herdr shows a popup only in the workspace active when it opened.
+fn show_popup(
+    cfg: &Config,
+    dir: &Path,
+    workspace: &str,
+    cwd: &str,
+    attach: Option<&str>,
+) -> io::Result<()> {
+    let (w, h) = cfg.size(true);
+    let (width, height) = (format!("{w}%"), format!("{h}%"));
+    // Popup processes get no HERDR_WORKSPACE_ID; pass it explicitly.
+    let workspace_env = format!("HERDR_WORKSPACE_ID={workspace}");
+    // Omitted when unknown, so the popup host falls back to the context.
+    let cwd_env = (!cwd.is_empty()).then(|| format!("HERDR_FLOAX_CWD={cwd}"));
+    let attach_env = attach.map(|session| format!("HERDR_FLOAX_ATTACH={session}"));
+    let mut args = vec![
+        "plugin",
+        "pane",
+        "open",
+        "--plugin",
+        "herdr-floax",
+        "--entrypoint",
+        "popup",
+        "--placement",
+        "popup",
+        "--width",
+        &width,
+        "--height",
+        &height,
+        "--env",
+        &workspace_env,
+    ];
+    for env in [&cwd_env, &attach_env].into_iter().flatten() {
+        args.extend(["--env", env]);
+    }
+    // Herdr allows one popup per server. A Floax popup left open in another
+    // workspace stays there, hidden, and makes this open fail with ui_busy.
+    // Close it (its session survives) and retry until Herdr frees the slot.
+    // ui_busy also means Settings, copy mode, or another popup or dialog is
+    // up; never close those. popup.close names no popup, so a Floax popup
+    // replaced by another in the instant between check and close is the one
+    // case this cannot rule out.
+    let busy = || io_err("Another Herdr popup or dialog is open. Close it and try again.");
+    let mut closed = false;
+    // Polls after our popup's host exited, while Herdr frees the slot.
+    let mut after_exit = 0;
+    for _ in 0..40 {
+        match call(&args)? {
+            Ok(_) => return Ok(()),
+            Err(error) if error["code"] == "ui_busy" => {
+                let ours = popup_workspace(dir)?.is_some();
+                if !closed {
+                    if !ours {
+                        return Err(busy());
+                    }
+                    close_popup()?;
+                    closed = true;
+                } else if !ours {
+                    after_exit += 1;
+                    if after_exit > 4 {
+                        return Err(busy());
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(error) => return Err(io_err(format!("Herdr plugin pane open: {error}"))),
+        }
+    }
+    Err(busy())
 }
 
 fn array<'a>(result: &'a Value, field: &str) -> io::Result<&'a Vec<Value>> {
@@ -300,15 +487,17 @@ pub fn register_view() -> io::Result<()> {
     remember_pane(&result["pane"], &state_dir()?)
 }
 
-/// A session record and whether its supervisor still holds the lock.
-fn read_record(path: &Path) -> io::Result<Option<(Record, bool)>> {
+/// A record and whether its writer still holds the lock.
+fn read_record<T: DeserializeOwned>(path: &Path) -> io::Result<Option<(T, bool)>> {
     let mut file = match OpenOptions::new().read(true).write(true).open(path) {
         Ok(file) => file,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error),
     };
-    let locked = match file.try_lock() {
-        Ok(()) => false, // Unlocked means the first shell exited.
+    // Shared, so concurrent readers never mistake each other for the writer,
+    // which holds an exclusive lock.
+    let locked = match file.try_lock_shared() {
+        Ok(()) => false, // Unlocked means the writer exited.
         Err(TryLockError::WouldBlock) => true,
         Err(TryLockError::Error(error)) => return Err(error),
     };
@@ -325,6 +514,7 @@ fn inventory(
     windows: &[Window],
 ) -> io::Result<Vec<Instance>> {
     let views = floating_panes(panes, dir);
+    let popup = popup_workspace(dir)?;
     let mut instances = Vec::new();
     for entry in fs::read_dir(dir)? {
         let path = entry?.path();
@@ -334,7 +524,7 @@ fn inventory(
         {
             continue;
         }
-        let Some((record, locked)) = read_record(&path)? else {
+        let Some((record, locked)) = read_record::<Record>(&path)? else {
             continue;
         };
         let session = session_name(dir, &record.workspace_id);
@@ -360,6 +550,7 @@ fn inventory(
                 .unwrap_or(&record.workspace_id)
                 .into(),
             pane_id: pane.and_then(|p| p["pane_id"].as_str()).map(String::from),
+            popup: popup.as_ref() == Some(&record.workspace_id),
             workspace_exists: workspace.is_some(),
             workspace_id: record.workspace_id,
             cwd: record.cwd,
@@ -456,9 +647,27 @@ pub fn toggle() -> io::Result<()> {
     let workspace = std::env::var("HERDR_WORKSPACE_ID")
         .unwrap_or(text(&current["pane"], "workspace_id")?.into());
     // Serialize rapid toggles so two actions cannot both decide to create.
-    let _guard = lock(&dir.join(format!("toggle-{}", key(&workspace))))?;
+    // A second press while the first is still working does nothing.
+    let _guard = match lock(&dir.join(format!("toggle-{}", key(&workspace)))) {
+        Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(()),
+        guard => guard?,
+    };
     let result = api(&["pane", "list", "--workspace", &workspace])?;
     let panes = array(&result, "panes")?;
+    let cfg = Config::load();
+    if use_popup(&cfg) {
+        // While the popup shows, its host handles the toggle key, so this
+        // normally runs with no popup here. The CLI can still invoke it.
+        if popup_workspace(&dir)?.as_deref() == Some(workspace.as_str()) {
+            return close_popup();
+        }
+        let cwd = panes
+            .iter()
+            .find(|p| p["focused"] == true)
+            .and_then(|p| p["cwd"].as_str())
+            .unwrap_or("");
+        return show_popup(&cfg, &dir, &workspace, cwd, None);
+    }
     if let Some(pane) = floating_panes(panes, &dir).first() {
         let id = text(pane, "pane_id")?;
         if pane["focused"] == true {
@@ -544,6 +753,33 @@ fn navigate(instance: &Instance, window: Option<&Window>) -> io::Result<()> {
     if let Some(window) = window {
         show_window(&fresh, window)?;
     }
+    // A new view attaches the root session unless told otherwise.
+    let attach = window
+        .filter(|w| w.session_name != fresh.session)
+        .map(|w| w.session_id.as_str());
+    let cfg = Config::load();
+    if fresh.pane_id.is_none() && use_popup(&cfg) {
+        // Lock before leaving the picker's workspace, so a failure here
+        // still shows in the picker.
+        let dir = state_dir()?;
+        let _guard = lock(&dir.join(format!("toggle-{}", key(&fresh.workspace_id))))?;
+        // A toggle could have opened or closed it while we were refreshing.
+        let open = popup_workspace(&dir)?.as_deref() == Some(fresh.workspace_id.as_str());
+        // A popup shows only in the workspace active when it opened. An open
+        // Floax popup reappears when its workspace is focused again.
+        api(&["workspace", "focus", &fresh.workspace_id])?;
+        if !open {
+            if let Err(error) = show_popup(&cfg, &dir, &fresh.workspace_id, &fresh.cwd, attach) {
+                // Return to the picker so the error is visible.
+                if let Ok(origin) = std::env::var("HERDR_WORKSPACE_ID") {
+                    let _ = api(&["workspace", "focus", &origin]);
+                }
+                return Err(error);
+            }
+        }
+        // The picker exits next, which closes its split under the popup.
+        return Ok(());
+    }
     let target = if let Some(id) = fresh.pane_id.clone() {
         id
     } else {
@@ -558,10 +794,6 @@ fn navigate(instance: &Instance, window: Option<&Window>) -> io::Result<()> {
             let target = panes
                 .first()
                 .ok_or_else(|| io_err("Workspace has no target pane"))?;
-            // A new view attaches the root session unless told otherwise.
-            let attach = window
-                .filter(|w| w.session_name != fresh.session)
-                .map(|w| w.session_id.as_str());
             open_floating(text(target, "pane_id")?, &fresh.cwd, &dir, attach)?
         }
     };
@@ -658,7 +890,7 @@ fn draw_picker(frame: &mut Frame, instances: &[Instance], state: &mut ListState,
             }
             let status = if !i.workspace_exists {
                 "workspace closed"
-            } else if i.pane_id.is_some() {
+            } else if i.pane_id.is_some() || i.popup {
                 "open"
             } else {
                 "detached"
@@ -805,6 +1037,18 @@ mod tests {
         let detached = inventory(&dir, &workspaces, &[], &[]).unwrap();
         assert_eq!(detached.len(), 1);
         assert!(detached[0].pane_id.is_none());
+        assert!(!detached[0].popup);
+        // A popup view has no pane; its host's claim marks the session open.
+        let mut popup = lock(&dir.join("popup.json")).unwrap();
+        popup.write_all(br#"{"workspace_id":"w2"}"#).unwrap();
+        assert!(inventory(&dir, &workspaces, &[], &[]).unwrap()[0].popup);
+        drop(popup);
+        assert!(!inventory(&dir, &workspaces, &[], &[]).unwrap()[0].popup);
+        // Another reader mid-check must not make a stale record look live.
+        let other_reader = File::open(dir.join("popup.json")).unwrap();
+        other_reader.try_lock_shared().unwrap();
+        assert_eq!(popup_workspace(&dir).unwrap(), None);
+        drop(other_reader);
         let mut reused_id = pane;
         reused_id["terminal_id"] = json!("different");
         assert!(inventory(&dir, &workspaces, &[reused_id], &[]).unwrap()[0]
@@ -812,6 +1056,95 @@ mod tests {
             .is_none());
         drop(live);
         assert!(inventory(&dir, &workspaces, &[], &[]).unwrap().is_empty());
+    }
+
+    #[test]
+    fn busy_popup_slot_is_closed_only_when_it_is_floax() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::net::UnixListener;
+        use std::sync::{Arc, Mutex};
+
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().to_owned();
+        // Fake Herdr: the popup slot is busy until the `free` file exists.
+        let bin = dir.join("herdr");
+        fs::write(
+            &bin,
+            format!(
+                "#!/bin/sh\nif [ -f '{0}/free' ]; then echo '{{\"result\":{{\"type\":\"ok\"}}}}'; exit 0; fi\n\
+                 echo '{{\"error\":{{\"code\":\"ui_busy\",\"message\":\"busy\"}}}}' >&2; exit 1\n",
+                dir.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&bin, fs::Permissions::from_mode(0o700)).unwrap();
+        // Fake socket: counts popup.close requests and runs `on_close`.
+        let socket = dir.join("herdr.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let closes = Arc::new(Mutex::new(0));
+        let on_close: Arc<Mutex<Box<dyn FnMut() + Send>>> = Arc::new(Mutex::new(Box::new(|| {})));
+        {
+            let (closes, on_close) = (Arc::clone(&closes), Arc::clone(&on_close));
+            std::thread::spawn(move || {
+                for stream in listener.incoming() {
+                    let mut stream = stream.unwrap();
+                    let mut line = String::new();
+                    io::BufReader::new(&stream).read_line(&mut line).unwrap();
+                    assert!(line.contains("popup.close"));
+                    *closes.lock().unwrap() += 1;
+                    (on_close.lock().unwrap())();
+                    stream
+                        .write_all(b"{\"id\":\"x\",\"result\":{\"type\":\"ok\"}}\n")
+                        .unwrap();
+                }
+            });
+        }
+        std::env::set_var("HERDR_BIN_PATH", &bin);
+        std::env::set_var("HERDR_SOCKET_PATH", &socket);
+        let open = || show_popup(&Config::default(), &dir, "w2", "/tmp", None);
+        let claim = || {
+            let mut file = lock(&dir.join("popup.json")).unwrap();
+            file.write_all(br#"{"workspace_id":"w1"}"#).unwrap();
+            file
+        };
+
+        // Another plugin's popup or a Herdr dialog: never closed.
+        assert!(open().is_err());
+        assert_eq!(*closes.lock().unwrap(), 0);
+
+        // A hidden Floax popup: closed once, then the slot frees.
+        let held = Mutex::new(Some(claim()));
+        let free = dir.join("free");
+        *on_close.lock().unwrap() = Box::new(move || {
+            drop(held.lock().unwrap().take());
+            fs::write(&free, "").unwrap();
+        });
+        assert!(open().is_ok());
+        assert_eq!(*closes.lock().unwrap(), 1);
+
+        // Our popup closed, but something else keeps the slot busy: one
+        // close, then a prompt error rather than retrying for seconds.
+        fs::remove_file(dir.join("free")).unwrap();
+        let held = Mutex::new(Some(claim()));
+        *on_close.lock().unwrap() = Box::new(move || drop(held.lock().unwrap().take()));
+        let started = std::time::Instant::now();
+        let error = open().unwrap_err();
+        assert!(error.to_string().contains("Another Herdr popup"), "{error}");
+        assert_eq!(*closes.lock().unwrap(), 2);
+        assert!(started.elapsed() < Duration::from_millis(1500));
+    }
+
+    #[test]
+    fn popups_need_herdr_0_7_4() {
+        let supported = |text: &str| parse_version(text).is_some_and(|v| v >= (0, 7, 4));
+        assert!(!supported("herdr 0.7.3"));
+        assert!(supported("herdr 0.7.4"));
+        assert!(
+            supported("herdr 0.10.0"),
+            "compare numerically, not as text"
+        );
+        assert!(supported("herdr 0.9.6-preview.1\n"));
+        assert!(!supported("not herdr"));
     }
 
     #[test]

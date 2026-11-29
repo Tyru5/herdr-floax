@@ -1,17 +1,30 @@
-//! Floating-box configuration: size percentages and the key hint shown in the
-//! bottom border.
+//! Floax configuration: display mode, size percentages, and the key hint shown
+//! in the split-mode bottom border.
 //!
 //! Precedence: built-in defaults < `floax.conf` in `$HERDR_PLUGIN_CONFIG_DIR`
 //! (KEY=VALUE lines) < `HERDR_FLOAX_*` environment variables. The env layer
 //! lets the toggle script (or the user) override per-invocation without
 //! touching the config file.
 
+/// How the floating shell is shown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    /// `Popup` when the running Herdr supports popups (0.7.4+), else `Split`.
+    Auto,
+    /// Herdr's native session-modal popup, over the live workspace.
+    Popup,
+    /// A zoomed split pane that draws its own box over a solid backdrop.
+    Split,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Config {
-    /// Box width as a percentage of the pane, clamped to 20..=100.
-    pub width_pct: u16,
-    /// Box height as a percentage of the pane, clamped to 20..=100.
-    pub height_pct: u16,
+    pub mode: Mode,
+    /// Box width as a percentage, clamped to 20..=100. `None` uses the
+    /// mode's default (see `size`).
+    pub width_pct: Option<u16>,
+    /// Box height as a percentage, clamped to 20..=100.
+    pub height_pct: Option<u16>,
     /// The toggle key shown in the bottom-border hint (display only).
     pub key_hint: String,
     /// Optional backdrop fill override. `None` uses the terminal's default
@@ -21,12 +34,10 @@ pub struct Config {
 
 impl Default for Config {
     fn default() -> Self {
-        // Generous defaults: the backdrop is dead space (see README
-        // "Limitations" — it can't show the real workspace dimmed), so margin
-        // is wasted space. Keep just enough inset to read as a floating box.
         Self {
-            width_pct: 98,
-            height_pct: 96,
+            mode: Mode::Auto,
+            width_pct: None,
+            height_pct: None,
             key_hint: "prefix+f".into(),
             backdrop: None,
         }
@@ -34,6 +45,15 @@ impl Default for Config {
 }
 
 impl Config {
+    /// Box size as (width, height) percentages. A popup floats over the live
+    /// workspace, so it leaves room around it. The split view's backdrop is
+    /// dead space (see README "Limitations"), so it keeps just enough inset
+    /// to read as a floating box.
+    pub fn size(&self, popup: bool) -> (u16, u16) {
+        let (w, h) = if popup { (80, 80) } else { (98, 96) };
+        (self.width_pct.unwrap_or(w), self.height_pct.unwrap_or(h))
+    }
+
     /// Resolve config from the plugin config dir and the process environment.
     pub fn load() -> Self {
         let mut cfg = Self::default();
@@ -61,6 +81,9 @@ impl Config {
 
     /// Apply `HERDR_FLOAX_*` overrides from an env lookup (injected for tests).
     pub fn apply_env(&mut self, get: impl Fn(&str) -> Option<String>) {
+        if let Some(v) = get("HERDR_FLOAX_MODE") {
+            self.set("mode", &v);
+        }
         if let Some(v) = get("HERDR_FLOAX_WIDTH_PCT") {
             self.set("width_pct", &v);
         }
@@ -77,14 +100,20 @@ impl Config {
 
     fn set(&mut self, key: &str, val: &str) {
         match key {
+            "mode" => match val {
+                "auto" => self.mode = Mode::Auto,
+                "popup" => self.mode = Mode::Popup,
+                "split" => self.mode = Mode::Split,
+                _ => {}
+            },
             "width_pct" => {
                 if let Ok(n) = val.parse::<u16>() {
-                    self.width_pct = clamp_pct(n);
+                    self.width_pct = Some(clamp_pct(n));
                 }
             }
             "height_pct" => {
                 if let Ok(n) = val.parse::<u16>() {
-                    self.height_pct = clamp_pct(n);
+                    self.height_pct = Some(clamp_pct(n));
                 }
             }
             "key_hint" => {
@@ -124,25 +153,37 @@ mod tests {
     use super::*;
 
     #[test]
-    fn defaults() {
-        let c = Config::default();
-        assert_eq!((c.width_pct, c.height_pct), (98, 96));
+    fn defaults_depend_on_mode_until_configured() {
+        let mut c = Config::default();
+        assert_eq!(c.mode, Mode::Auto);
+        assert_eq!((c.size(false), c.size(true)), ((98, 96), (80, 80)));
+        c.apply_conf("height_pct = 50\n");
+        assert_eq!((c.size(false), c.size(true)), ((98, 50), (80, 50)));
+    }
+
+    #[test]
+    fn mode_parses_and_env_overrides() {
+        let mut c = Config::default();
+        c.apply_conf("mode = split\nmode = sideways\n");
+        assert_eq!(c.mode, Mode::Split);
+        c.apply_env(|k| (k == "HERDR_FLOAX_MODE").then(|| "popup".to_string()));
+        assert_eq!(c.mode, Mode::Popup);
     }
 
     #[test]
     fn conf_lines_parse_with_comments_and_junk() {
         let mut c = Config::default();
         c.apply_conf("# floax\nwidth_pct = 60\n\nheight_pct=45\nnot a kv line\nunknown=1\n");
-        assert_eq!((c.width_pct, c.height_pct), (60, 45));
+        assert_eq!((c.width_pct, c.height_pct), (Some(60), Some(45)));
     }
 
     #[test]
     fn pct_clamped_and_bad_values_ignored() {
         let mut c = Config::default();
         c.apply_conf("width_pct=5\nheight_pct=999\n");
-        assert_eq!((c.width_pct, c.height_pct), (20, 100));
+        assert_eq!((c.width_pct, c.height_pct), (Some(20), Some(100)));
         c.apply_conf("width_pct=banana\n");
-        assert_eq!(c.width_pct, 20); // unchanged by unparsable value
+        assert_eq!(c.width_pct, Some(20)); // unchanged by unparsable value
     }
 
     #[test]
@@ -150,7 +191,7 @@ mod tests {
         let mut c = Config::default();
         c.apply_conf("width_pct=60\n");
         c.apply_env(|k| (k == "HERDR_FLOAX_WIDTH_PCT").then(|| "90".to_string()));
-        assert_eq!(c.width_pct, 90);
+        assert_eq!(c.width_pct, Some(90));
     }
 
     #[test]

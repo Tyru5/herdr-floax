@@ -1,32 +1,31 @@
 //! herdr-floax — a floating scratch shell for herdr, à la tmux-floax.
 //!
-//! Runs as one persistent herdr pane (opened as a zoomed split by the toggle
-//! action) and draws a centered, sized box hosting a real shell PTY. herdr has
-//! no sized floating-pane primitive that survives a keybinding — its
-//! `overlay`/`zoomed` placements are transient views torn down when the
-//! invoking action finishes — so the floating look is drawn here, in-process,
-//! the same way herdr-file-viewer draws its help overlay. The box hosts a live
-//! PTY rather than static text, which is what makes it a shell and not a modal.
+//! Two display modes share one session model (see `config::Mode`):
 //!
-//! KNOWN LIMITATION: the backdrop around the box is a solid fill this app
-//! paints, NOT the user's live panes dimmed behind it (tmux-floax shows the
-//! real session through its popup). A plugin only controls its own pane's
-//! canvas — herdr owns the other panes' PTYs and has no primitive for
-//! compositing a persistent popup over them. See README.md "Limitations".
+//! - Popup (Herdr 0.7.4+, the default when available): Herdr's native
+//!   session-modal popup floats over the live workspace. `popup.rs` hosts the
+//!   shell there and handles the toggle key itself, because a popup receives
+//!   every key, including Herdr's prefix.
+//! - Split (older Herdr, or `mode = split`): one persistent Herdr pane, opened
+//!   as a zoomed split by the toggle action, draws a centered, sized box
+//!   hosting the shell PTY. Herdr's `overlay`/`zoomed` placements are torn
+//!   down when the invoking action finishes, so the box is drawn here, over a
+//!   solid backdrop rather than the user's live panes (README "Limitations").
+//!   Herdr intercepts its prefix key before this pane, so the toggle keeps
+//!   working while the shell is focused.
 //!
-//! Input is raw stdin passthrough: every byte herdr delivers to this pane goes
-//! to the embedded shell verbatim (no lossy key-event translation), so vim,
-//! REPLs, paste, and modifier chords all behave. herdr's prefix key never
-//! reaches us — herdr intercepts it — so the toggle keybinding keeps working
-//! while the shell is focused.
+//! Input is raw stdin passthrough in both modes: bytes go to the embedded
+//! shell verbatim (no lossy key-event translation), so vim, REPLs, paste, and
+//! modifier chords all behave.
 //!
 //! The embedded program is scripts/floating-shell.sh (a login shell wrapped in
 //! a per-workspace dtach/abduco/tmux session when available), so the session
-//! survives the pane being closed on dismiss and re-attaches on reopen.
+//! survives the view closing on dismiss and re-attaches on reopen.
 
 mod config;
 mod instances;
 mod keybindings;
+mod popup;
 mod ui;
 
 use std::io::{Read, Write};
@@ -69,10 +68,32 @@ fn pty_size(inner: Rect) -> PtySize {
     }
 }
 
+/// The embedded program, scripts/floating-shell.sh, started in the
+/// requested directory with this process's environment.
+fn shell_command() -> CommandBuilder {
+    let root = std::env::var("HERDR_PLUGIN_ROOT").unwrap_or_else(|_| ".".into());
+    let mut cmd = CommandBuilder::new("bash");
+    cmd.arg(format!("{root}/scripts/floating-shell.sh"));
+    for (k, v) in std::env::vars() {
+        cmd.env(k, v);
+    }
+    cmd.env("TERM", "xterm-256color");
+    if let Ok(d) = std::env::var("HERDR_FLOAX_CWD") {
+        if !d.is_empty() && std::path::Path::new(&d).is_dir() {
+            cmd.cwd(d);
+        }
+    }
+    cmd
+}
+
 fn main() -> std::io::Result<()> {
     match std::env::args().nth(1).as_deref() {
         Some("--install-keybindings") => return keybindings::install(),
-        Some("--toggle") => return instances::toggle(),
+        // Actions have no visible output, so surface failures as a toast.
+        Some("--toggle") => {
+            return instances::toggle().inspect_err(|e| instances::notify(&e.to_string()))
+        }
+        Some("--popup") => return popup::run(),
         Some("--instances-open") => return instances::open_picker(),
         Some("--instances") => return instances::picker(),
         Some("--finish-navigation") => {
@@ -106,19 +127,7 @@ fn main() -> std::io::Result<()> {
     let pty = native_pty_system();
     let pair = pty.openpty(pty_size(inner)).map_err(io_err)?;
 
-    let root = std::env::var("HERDR_PLUGIN_ROOT").unwrap_or_else(|_| ".".into());
-    let mut cmd = CommandBuilder::new("bash");
-    cmd.arg(format!("{root}/scripts/floating-shell.sh"));
-    for (k, v) in std::env::vars() {
-        cmd.env(k, v);
-    }
-    cmd.env("TERM", "xterm-256color");
-    if let Ok(d) = std::env::var("HERDR_FLOAX_CWD") {
-        if !d.is_empty() && std::path::Path::new(&d).is_dir() {
-            cmd.cwd(d);
-        }
-    }
-    let mut child = pair.slave.spawn_command(cmd).map_err(io_err)?;
+    let mut child = pair.slave.spawn_command(shell_command()).map_err(io_err)?;
     drop(pair.slave);
 
     let parser = Arc::new(Mutex::new(vt100::Parser::new(inner.height, inner.width, 0)));

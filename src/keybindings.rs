@@ -7,6 +7,28 @@ use std::path::PathBuf;
 
 use crate::io_err;
 
+fn config_dir() -> io::Result<PathBuf> {
+    Ok(match std::env::var_os("HERDR_CONFIG_DIR") {
+        Some(dir) => PathBuf::from(dir),
+        None => PathBuf::from(std::env::var_os("HOME").ok_or_else(|| io_err("HOME is unset"))?)
+            .join(".config/herdr"),
+    })
+}
+
+/// Herdr's `config.toml` text; empty when the file does not exist.
+fn read_config(dir: &std::path::Path) -> io::Result<String> {
+    match fs::read_to_string(dir.join("config.toml")) {
+        Ok(text) => Ok(text),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(String::new()),
+        Err(error) => Err(error),
+    }
+}
+
+/// The user's parsed Herdr config.
+pub fn herdr_config() -> io::Result<toml::Table> {
+    toml::from_str(&read_config(&config_dir()?)?).map_err(io_err)
+}
+
 pub fn install() -> io::Result<()> {
     let mut args = std::env::args().skip(2);
     let toggle = args
@@ -17,17 +39,9 @@ pub fn install() -> io::Result<()> {
         .next()
         .or_else(|| std::env::var("HERDR_FLOAX_INSTANCES_KEY").ok())
         .unwrap_or_else(|| "prefix+i".into());
-    let dir = match std::env::var_os("HERDR_CONFIG_DIR") {
-        Some(dir) => PathBuf::from(dir),
-        None => PathBuf::from(std::env::var_os("HOME").ok_or_else(|| io_err("HOME is unset"))?)
-            .join(".config/herdr"),
-    };
+    let dir = config_dir()?;
     let cfg = dir.join("config.toml");
-    let original = match fs::read_to_string(&cfg) {
-        Ok(text) => text,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => String::new(),
-        Err(error) => return Err(error),
-    };
+    let original = read_config(&dir)?;
     let document: toml::Table = toml::from_str(&original).map_err(io_err)?;
     let bindings = document
         .get("keys")
