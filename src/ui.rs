@@ -11,8 +11,9 @@ use crate::config::Config;
 /// The floating box (border included), centered in `area` per the configured
 /// percentages. Width/height are clamped so tiny panes still get a usable box.
 pub fn box_rect(area: Rect, cfg: &Config) -> Rect {
-    let w = ((u32::from(area.width) * u32::from(cfg.width_pct)) / 100) as u16;
-    let h = ((u32::from(area.height) * u32::from(cfg.height_pct)) / 100) as u16;
+    let (w_pct, h_pct) = cfg.size(false);
+    let w = ((u32::from(area.width) * u32::from(w_pct)) / 100) as u16;
+    let h = ((u32::from(area.height) * u32::from(h_pct)) / 100) as u16;
     let w = w.clamp(20.min(area.width), area.width);
     let h = h.clamp(5.min(area.height), area.height);
     Rect::new(
@@ -128,8 +129,8 @@ mod tests {
 
     fn cfg(w: u16, h: u16) -> Config {
         Config {
-            width_pct: w,
-            height_pct: h,
+            width_pct: Some(w),
+            height_pct: Some(h),
             ..Config::default()
         }
     }

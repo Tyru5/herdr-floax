@@ -3,19 +3,25 @@
 # Copy to the plugin's config dir (herdr plugin config-dir herdr-floax):
 #   ~/.config/herdr/plugins/config/herdr-floax/floax.conf
 #
-# Values are read when the floating pane opens. Env vars HERDR_FLOAX_WIDTH_PCT /
-# HERDR_FLOAX_HEIGHT_PCT / HERDR_FLOAX_KEY_HINT override these per-invocation.
+# Values are read when the floating shell opens. Env vars HERDR_FLOAX_MODE /
+# HERDR_FLOAX_WIDTH_PCT / HERDR_FLOAX_HEIGHT_PCT / HERDR_FLOAX_KEY_HINT /
+# HERDR_FLOAX_BACKDROP override these per-invocation.
 
-# Floating box size as a percentage of the pane (clamped 20..100). Defaults are
-# generous because the backdrop is dead space (see README "Limitations"),
-# so extra margin is wasted space.
-width_pct = 98
-height_pct = 96
+# auto: herdr's native popup on herdr 0.7.4+, else split.
+# popup: native popup over the live workspace. split: zoomed split pane that
+# draws its own box over a solid backdrop (see README "Limitations").
+mode = auto
 
-# The toggle key shown in the bottom-border hint (display only — the actual
-# keybinding lives in ~/.config/herdr/config.toml).
+# Floating box size as a percentage (clamped 20..100). Defaults: 80x80 in
+# popup mode; 98x96 in split mode, whose backdrop is dead space.
+# width_pct = 80
+# height_pct = 80
+
+# Split mode: the toggle key shown in the bottom-border hint (display only —
+# the actual keybinding lives in ~/.config/herdr/config.toml). Popup mode
+# reads the binding from herdr's config instead.
 key_hint = prefix+f
 
-# Optional backdrop fill color around the box, as #rrggbb. By default the
-# current terminal background is used.
+# Split mode: optional backdrop fill color around the box, as #rrggbb. By
+# default the current terminal background is used.
 # backdrop = #102030

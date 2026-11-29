@@ -3,10 +3,11 @@
 A floating scratch shell for the current [herdr](https://herdr.dev) workspace —
 inspired by [`tmux-floax`](https://github.com/omerxx/tmux-floax).
 
-One keybinding toggles a floating pane: **open → reveal → dismiss**, one
-instance per workspace. The floating pane is a real, fully-interactive herdr
-pane (your login shell) — you can do anything in it that you can in a normal
-pane. Its session persists across toggles.
+One keybinding toggles a floating shell: **open → dismiss**, one session per
+workspace. It is your real login shell, fully interactive, and its session
+persists across toggles. On herdr 0.7.4 or newer it opens in herdr's native
+popup, floating over your live workspace; on older herdr it falls back to a
+zoomed split that draws its own box (see [Display modes](#display-modes)).
 
 **`prefix+i` opens the instance picker.** It shows the total number of running
 shell sessions in the connected Herdr server, including dismissed sessions,
@@ -25,9 +26,57 @@ sessions it creates; dismiss and reopen it once. If another workspace's view
 switches into a nested session, that session moves under the other workspace.
 Orphaned sessions, whose root session has ended, are not listed.
 
+## Display modes
+
+Set `mode` in `floax.conf` (or `HERDR_FLOAX_MODE`):
+
+- **`auto`** (default): `popup` on herdr 0.7.4 or newer, `split` otherwise.
+- **`popup`**: herdr's native session-modal popup, sized by
+  `width_pct`/`height_pct` (default 80%×80%) and drawn over your live panes.
+- **`split`**: the original zoomed split described under
+  [How it works](#how-it-works), with a solid backdrop.
+
+### Popup mode
+
+- **Hiding:** a herdr popup receives every key, including herdr's prefix, so
+  herdr never sees your toggle binding while the popup is open. Floax handles
+  it instead: it reads `keys.prefix` (one key or a list) and your
+  `herdr-floax.toggle` binding from `~/.config/herdr/config.toml`, and hides
+  the popup when you press that binding. Every other key, including other
+  prefix combinations, reaches the shell unchanged. This works whether the
+  app inside uses legacy keys, the kitty keyboard protocol, or
+  modifyOtherKeys. The backend's own detach key (`Ctrl-\` for dtach and
+  abduco, `C-b d` for tmux) also hides it.
+- **Bindings:** any key herdr's binding syntax accepts works: letters,
+  digits, named punctuation (`plus`, `minus`, `backtick`, ...), `space`,
+  `tab`, `enter`, `esc`, `backspace`, arrows, and `f1`–`f12`, with `ctrl`,
+  `alt`, and `shift`. `cmd`/`super` is only seen when the app inside uses the
+  kitty keyboard protocol. The binding is read when the popup opens; after
+  changing it, hide and reopen the popup.
+- **Pastes:** a bracketed paste goes to the shell verbatim, even if it
+  contains your toggle binding. Herdr brackets a paste only once the app
+  inside has asked for it. dtach and abduco do not replay that request on
+  reattach, so right after reopening, until the shell draws its next prompt,
+  a pasted toggle binding still hides the popup, as it would trigger herdr's
+  own bindings outside the popup.
+- **Remote:** with `herdr --remote` and local keybindings (the default),
+  Floax reads the server's `config.toml`, so it matches the server's toggle
+  binding, not your local one.
+- **One popup per server:** herdr allows one popup at a time. Switching
+  workspaces hides it, and focusing its workspace again shows it. Toggling in
+  another workspace closes the hidden Floax popup (its shell keeps running)
+  and opens that workspace's own. Floax never closes a popup or dialog that
+  isn't its own; it shows a herdr toast instead (visible when
+  `ui.toast.delivery` is not `off`).
+- **All clients:** like every herdr popup, it shows on every attached client
+  and takes input from each of them.
+- **Picker:** a popup has no pane, so the picker marks a session `open` while
+  its popup exists, even hidden. Selecting it focuses that workspace, which
+  shows the popup; selecting a detached session opens its popup there.
+
 ## How it works
 
-Pressing the key toggles one floating pane per workspace:
+In split mode, pressing the key toggles one floating pane per workspace:
 
 - **no floating pane yet** → opens a centered, sized popup (default 98%×96% —
   generous, since the backdrop is dead space; see
@@ -85,6 +134,9 @@ picker key with the installer's second argument.
 
 ## Limitations
 
+These apply to split mode. Popup mode, the default on herdr 0.7.4 or newer,
+floats over your real workspace.
+
 **The backdrop is not your real workspace.** In tmux-floax, the popup floats
 over your *live* session — you see your actual panes, dimmed, behind the box.
 herdr-floax cannot replicate that: the plugin only controls its own pane's
@@ -102,8 +154,7 @@ Related version-specific quirks this plugin works around (herdr 0.7.1):
   the starting directory travels via the `HERDR_FLOAX_CWD` env var and the
   shell script `cd`s itself.
 
-If a future herdr adds a persistent sized-overlay primitive, the app-drawn box
-(and this whole limitation) could be replaced by it.
+herdr 0.7.4 added that primitive, the popup placement; popup mode uses it.
 
 ## Configuration
 
@@ -112,14 +163,17 @@ Copy `floax.conf.example` to the plugin config dir
 `~/.config/herdr/plugins/config/herdr-floax/floax.conf`):
 
 ```conf
-width_pct = 98    # box width, % of the pane (20..100)
-height_pct = 96   # box height, % of the pane (20..100)
-key_hint = prefix+f   # shown in the bottom border (display only)
-# backdrop = #102030  # optional override; defaults to the terminal background
+mode = auto       # auto, popup, or split (see Display modes)
+# width_pct = 80  # box width, % (20..100); default 80 popup, 98 split
+# height_pct = 80 # box height, % (20..100); default 80 popup, 96 split
+key_hint = prefix+f   # split mode: shown in the bottom border (display only)
+# backdrop = #102030  # split mode: optional; defaults to the terminal background
 ```
 
-Env overrides per invocation: `HERDR_FLOAX_WIDTH_PCT`, `HERDR_FLOAX_HEIGHT_PCT`,
-`HERDR_FLOAX_KEY_HINT`, `HERDR_FLOAX_BACKDROP`.
+Env overrides per invocation: `HERDR_FLOAX_MODE`, `HERDR_FLOAX_WIDTH_PCT`,
+`HERDR_FLOAX_HEIGHT_PCT`, `HERDR_FLOAX_KEY_HINT`, `HERDR_FLOAX_BACKDROP`.
+Popup mode reads your toggle key from herdr's config, so `key_hint` does not
+affect it.
 
 ## Install
 
@@ -187,8 +241,8 @@ Reload herdr's config (or restart herdr) after changing it.
 
 | File | Purpose |
 |---|---|
-| `herdr-plugin.toml` | Manifest: floating shell and picker panes, toggle and instances actions, build. |
-| `src/` | Rust TUI, embedded shell PTY, session inventory, toggle, and picker navigation. |
+| `herdr-plugin.toml` | Manifest: popup, split, and picker panes, toggle and instances actions, build. |
+| `src/` | Popup host, split-mode TUI, embedded shell PTY, session inventory, toggle, and picker navigation. |
 | `scripts/floating-shell.sh` | The embedded program: a login shell (detach-wrapped when possible). |
 | `scripts/install-keybinding.sh` | Idempotently installs both overridable keybinds, including upgrades. |
 | `floax.conf.example` | Size/hint configuration template. |

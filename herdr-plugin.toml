@@ -1,23 +1,21 @@
 # herdr-plugin.toml — manifest for herdr-floax.
 #
 # A floating scratch shell for the current workspace, modeled on tmux-floax
-# (https://github.com/omerxx/tmux-floax). The pane runs a small Rust TUI that
-# draws a centered, sized box over a dimmed backdrop and hosts a real shell PTY
-# inside it — herdr has no sized floating-pane primitive that survives a
-# keybinding, so the floating look is drawn in-pane (the same way
-# herdr-file-viewer draws its help overlay). A single keybinding toggles it:
-# open -> reveal -> dismiss, one instance per workspace. The shell session
-# persists across toggles via a per-workspace detach session.
+# (https://github.com/omerxx/tmux-floax). A single keybinding toggles it:
+# open -> dismiss, one session per workspace, persisting across toggles via a
+# per-workspace detach session.
 #
-# KNOWN LIMITATION: the backdrop around the floating box is a solid fill drawn
-# by the app, NOT the user's live panes dimmed behind it (as tmux-floax shows).
-# A plugin only controls its own pane's canvas; herdr owns the other panes'
-# PTYs and has no primitive for compositing a persistent popup over them. See
-# README.md "Limitations".
+# Two display modes (floax.conf `mode`):
+# - popup (Herdr 0.7.4+, the `auto` default there): Herdr's native popup
+#   floats over the live workspace. A popup receives every key, including
+#   Herdr's prefix, so the popup host handles the toggle binding itself.
+# - split (older Herdr): the pane runs a small Rust TUI that draws a centered,
+#   sized box hosting the shell PTY. Its backdrop is a solid fill, NOT the
+#   user's live panes; see README.md "Limitations".
 
 id = "herdr-floax"
 name = "herdr-floax"
-version = "0.4.0"
+version = "0.5.0"
 description = "Toggle a floating scratch shell (sized popup) for the current workspace, à la tmux-floax."
 min_herdr_version = "0.7.0"
 platforms = ["linux", "macos"]
@@ -26,7 +24,7 @@ platforms = ["linux", "macos"]
 [[build]]
 command = ["cargo", "build", "--release"]
 
-# The floating pane: the floax TUI app hosting the shell PTY. Ownership is
+# Split mode's floating pane: the floax TUI app hosting the shell PTY. Ownership is
 # recorded by pane/terminal ID, so renaming the label is safe.
 # Placement is `split` — the toggle action zooms the pane so the app
 # fills the workspace and the drawn box appears centered over it. (herdr's
@@ -43,8 +41,18 @@ command = ["./target/release/herdr-floax"]
 [[actions]]
 id = "toggle"
 title = "Toggle floating pane"
-description = "Open, reveal, or dismiss the floating scratch shell for this workspace."
+description = "Open or dismiss the floating scratch shell for this workspace."
 command = ["./target/release/herdr-floax", "--toggle"]
+
+# Popup mode (Herdr 0.7.4+): the toggle action opens this entrypoint with
+# `--placement popup`, passing its size, workspace, and directory. The host
+# exits on the toggle key, closing it. No `placement` here: Herdr before
+# 0.7.4 rejects the whole manifest over an unknown placement value, which
+# would break split mode there too.
+[[panes]]
+id = "popup"
+title = "⌂ floax"
+command = ["./target/release/herdr-floax", "--popup"]
 
 [[panes]]
 id = "instances"
@@ -57,3 +65,4 @@ id = "instances"
 title = "Choose floating shell"
 description = "List running Floax sessions across this Herdr server and jump or reattach."
 command = ["./target/release/herdr-floax", "--instances-open"]
+
