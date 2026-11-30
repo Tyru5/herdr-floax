@@ -55,10 +55,11 @@ id = "popup"
 title = "⌂ floax"
 command = ["./target/release/herdr-floax", "--popup"]
 
+# The picker: a popup in popup mode, else a zoomed split. The opener passes
+# `--placement` either way, so none is set here, as for `popup`.
 [[panes]]
 id = "instances"
 title = "Floax instances"
-placement = "split"
 command = ["./target/release/herdr-floax", "--instances"]
 
 [[actions]]

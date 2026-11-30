@@ -4,9 +4,10 @@
 //! A popup receives every key, including Herdr's prefix, so Floax's bindings
 //! never reach Herdr while the popup is open. This host forwards bytes both
 //! ways and watches for the toggle and instances bindings itself, read from
-//! Herdr's config. Seeing one, the host exits, which closes the popup (the
-//! instances binding also opens the picker); the detached session
-//! (dtach/abduco/tmux) keeps the shell running.
+//! Herdr's config. On the toggle binding the host exits, which closes the
+//! popup; on the instances binding it opens the picker, which takes the
+//! popup's place. The detached session (dtach/abduco/tmux) keeps the shell
+//! running.
 //!
 //! Keys arrive in whatever encoding the app inside requested: legacy bytes,
 //! kitty keyboard protocol (`CSI 98;5u`), or xterm modifyOtherKeys
@@ -17,10 +18,12 @@
 //! complete or cancel the binding.
 
 use std::io::{self, Read, Write};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use portable_pty::{native_pty_system, PtySize};
+use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use serde_json::Value;
 
 use crate::{instances, io_err, keybindings};
@@ -163,30 +166,37 @@ fn parse_chord(text: &str) -> Option<Chord> {
 enum Action {
     /// `herdr-floax.toggle`: hide the popup.
     Hide,
-    /// `herdr-floax.instances`: hide the popup and open the picker, as the
-    /// binding does outside the popup.
+    /// `herdr-floax.instances`: open the picker, which replaces the popup, as
+    /// the binding does outside the popup.
     Picker,
+}
+
+/// One string or a list of strings, as Herdr's config allows.
+fn strings(value: Option<&toml::Value>) -> Vec<String> {
+    match value {
+        Some(toml::Value::String(s)) => vec![s.clone()],
+        Some(toml::Value::Array(items)) => items
+            .iter()
+            .filter_map(|i| i.as_str().map(String::from))
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// `keys.prefix`: one key or a list, `ctrl+b` by default.
+fn prefixes(config: &toml::Table) -> Vec<Chord> {
+    let mut prefixes = strings(config.get("keys").and_then(|k| k.get("prefix")));
+    if prefixes.is_empty() {
+        prefixes.push("ctrl+b".into());
+    }
+    prefixes.iter().filter_map(|p| parse_chord(p)).collect()
 }
 
 /// Key sequences the host acts on: each `herdr-floax.toggle` and
 /// `herdr-floax.instances` binding, expanded once per configured prefix key.
 fn triggers(config: &toml::Table) -> Vec<(Action, Vec<Chord>)> {
     let keys = config.get("keys");
-    let strings = |value: Option<&toml::Value>| -> Vec<String> {
-        match value {
-            Some(toml::Value::String(s)) => vec![s.clone()],
-            Some(toml::Value::Array(items)) => items
-                .iter()
-                .filter_map(|i| i.as_str().map(String::from))
-                .collect(),
-            _ => Vec::new(),
-        }
-    };
-    let mut prefixes = strings(keys.and_then(|k| k.get("prefix")));
-    if prefixes.is_empty() {
-        prefixes.push("ctrl+b".into());
-    }
-    let prefixes: Vec<Chord> = prefixes.iter().filter_map(|p| parse_chord(p)).collect();
+    let prefixes = prefixes(config);
     let bindings = keys
         .and_then(|k| k.get("command"))
         .and_then(toml::Value::as_array)
@@ -391,7 +401,12 @@ struct Interceptor {
     /// Inside a bracketed paste, forward verbatim until its end marker.
     paste: bool,
     /// Bytes that may start the paste end marker, waiting for the next read.
+    /// After a trigger, the rest of its read.
     carry: Vec<u8>,
+    /// Length of the trigger's first key at the start of `held`.
+    prefix_len: usize,
+    /// Input before a completed trigger, forwarded by the next `feed`.
+    out: Vec<u8>,
 }
 
 impl Interceptor {
@@ -402,6 +417,8 @@ impl Interceptor {
             held: Vec::new(),
             paste: false,
             carry: Vec::new(),
+            prefix_len: 0,
+            out: Vec::new(),
         }
     }
 
@@ -409,7 +426,7 @@ impl Interceptor {
     fn feed(&mut self, input: &[u8]) -> Result<Vec<u8>, Action> {
         let mut data = std::mem::take(&mut self.carry);
         data.extend_from_slice(input);
-        let mut out = Vec::with_capacity(data.len());
+        let mut out = std::mem::take(&mut self.out);
         let mut rest = &data[..];
         while !rest.is_empty() {
             if self.paste {
@@ -447,7 +464,11 @@ impl Interceptor {
                 if let Key::Press(c) = &key {
                     let second = |&&t: &&usize| matches(c, &self.triggers[t].1[1]);
                     if let Some(&t) = self.pending.iter().find(second) {
-                        return Err(self.triggers[t].0);
+                        // Only the prefix belongs to the binding; input held
+                        // after it still reaches the shell.
+                        out.extend_from_slice(&self.held[self.prefix_len..]);
+                        let action = self.triggers[t].0;
+                        return self.act(out, rest, action);
                     }
                 }
                 // Like Herdr's prefix mode, the next key ends the sequence;
@@ -462,7 +483,8 @@ impl Interceptor {
                     .iter()
                     .find(|(_, t)| t.len() == 1 && matches(c, &t[0]))
                 {
-                    return Err(*action);
+                    let action = *action;
+                    return self.act(out, rest, action);
                 }
                 self.pending = (0..self.triggers.len())
                     .filter(|&t| {
@@ -472,6 +494,7 @@ impl Interceptor {
                     .collect();
                 if !self.pending.is_empty() {
                     self.held.extend_from_slice(token);
+                    self.prefix_len = token.len();
                     continue;
                 }
             }
@@ -480,10 +503,129 @@ impl Interceptor {
         Ok(out)
     }
 
+    /// Ends `feed` at a completed trigger, keeping the input around it for
+    /// the next `feed`: after the picker binding, the host keeps forwarding
+    /// until the picker closes its popup.
+    fn act(&mut self, out: Vec<u8>, rest: &[u8], action: Action) -> Result<Vec<u8>, Action> {
+        self.out = out;
+        self.carry = rest.to_vec();
+        self.held.clear();
+        self.pending.clear();
+        Err(action)
+    }
+
     fn flush(&mut self, out: &mut Vec<u8>) {
         out.append(&mut self.held);
         self.pending.clear();
     }
+}
+
+/// The instances binding inside the picker's popup. Like the shell popup,
+/// the picker popup receives Herdr's prefix, so it matches the binding
+/// itself, which closes it as the binding toggles the picker elsewhere.
+pub struct PickerKeys {
+    sequences: Vec<Vec<Chord>>,
+    prefixes: Vec<Chord>,
+    /// Sequences whose first key was the last key pressed.
+    pending: Vec<usize>,
+    /// The last key was a prefix that started no sequence's second key.
+    armed: bool,
+}
+
+impl PickerKeys {
+    /// Without a readable config, Esc and q still close the picker.
+    pub fn load() -> Self {
+        Self::new(&keybindings::herdr_config().unwrap_or_default())
+    }
+
+    fn new(config: &toml::Table) -> Self {
+        let sequences = triggers(config)
+            .into_iter()
+            .filter(|(action, _)| *action == Action::Picker)
+            .map(|(_, keys)| keys)
+            .collect();
+        Self {
+            sequences,
+            prefixes: prefixes(config),
+            pending: Vec::new(),
+            armed: false,
+        }
+    }
+
+    /// Whether `key` completes the binding. Other keys, including the one
+    /// after a prefix that completes nothing, keep their picker meaning.
+    pub fn closes(&mut self, key: &KeyEvent) -> bool {
+        let pending = std::mem::take(&mut self.pending);
+        self.armed = false;
+        let Some(chord) = key_chord(key) else {
+            return false;
+        };
+        // Like Herdr's prefix mode, the next key ends the sequence; it does
+        // not start another.
+        if !pending.is_empty() {
+            return pending
+                .iter()
+                .any(|&s| matches(&chord, &self.sequences[s][1]));
+        }
+        if self
+            .sequences
+            .iter()
+            .any(|keys| keys.len() == 1 && matches(&chord, &keys[0]))
+        {
+            return true;
+        }
+        self.pending = (0..self.sequences.len())
+            .filter(|&s| self.sequences[s].len() == 2 && matches(&chord, &self.sequences[s][0]))
+            .collect();
+        self.armed = self.prefixes.iter().any(|p| matches(&chord, p));
+        false
+    }
+
+    /// Whether the last key was Herdr's prefix. Like in Herdr, it then does
+    /// nothing else, so a prefix such as `ctrl+q` does not close the picker
+    /// as `q` would, whether or not the instances binding uses it.
+    pub fn armed(&self) -> bool {
+        self.armed
+    }
+}
+
+/// A crossterm key event as Herdr would decode the same bytes (see `legacy`).
+fn key_chord(key: &KeyEvent) -> Option<Chord> {
+    let mut mods = 0;
+    for (flag, bit) in [
+        (KeyModifiers::SHIFT, SHIFT),
+        (KeyModifiers::CONTROL, CTRL),
+        (KeyModifiers::ALT, ALT),
+        (KeyModifiers::SUPER, SUPER),
+        (KeyModifiers::HYPER, HYPER),
+    ] {
+        if key.modifiers.contains(flag) {
+            mods |= bit;
+        }
+    }
+    let code = match key.code {
+        // crossterm reads bytes 0x1c..=0x1f as Ctrl+4..7; Herdr reads them
+        // as Ctrl+\ ] ^ _.
+        KeyCode::Char(c @ '4'..='7') if mods & CTRL != 0 => {
+            ['\\', ']', '^', '_'][c as usize - '4' as usize] as u32
+        }
+        KeyCode::Char(c) => c as u32,
+        KeyCode::Enter => ENTER,
+        KeyCode::Tab => TAB,
+        KeyCode::BackTab => {
+            mods |= SHIFT;
+            TAB
+        }
+        KeyCode::Esc => ESC,
+        KeyCode::Backspace => BACKSPACE,
+        KeyCode::Left => LEFT,
+        KeyCode::Right => RIGHT,
+        KeyCode::Up => UP,
+        KeyCode::Down => DOWN,
+        KeyCode::F(n @ 1..) => F1 + u32::from(n) - 1,
+        _ => return None,
+    };
+    Some(Chord::new(code, mods))
 }
 
 fn size() -> PtySize {
@@ -496,15 +638,32 @@ fn size() -> PtySize {
     }
 }
 
-/// Opens the picker as the `herdr-floax.instances` action would. It runs in
-/// its own OS session: Herdr may end this popup's session as it closes.
-fn open_picker_after_exit() {
-    if let Err(error) = spawn_picker() {
-        instances::notify(&format!("Could not open the Floax picker: {error}"));
+/// Opens the picker as the `herdr-floax.instances` action would, closing
+/// this popup. It runs in its own OS session: Herdr may end this popup's
+/// session as it closes.
+fn open_picker() {
+    // Pressing the binding again before the picker appears would start a
+    // second open racing this one. Allow another only once this one failed.
+    static OPENING: AtomicBool = AtomicBool::new(false);
+    if OPENING.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    match spawn_picker() {
+        Ok(mut child) => {
+            std::thread::spawn(move || {
+                if !child.wait().is_ok_and(|status| status.success()) {
+                    OPENING.store(false, Ordering::SeqCst);
+                }
+            });
+        }
+        Err(error) => {
+            OPENING.store(false, Ordering::SeqCst);
+            instances::notify(&format!("Could not open the Floax picker: {error}"));
+        }
     }
 }
 
-fn spawn_picker() -> io::Result<()> {
+fn spawn_picker() -> io::Result<std::process::Child> {
     use std::os::unix::process::CommandExt;
     let mut command = std::process::Command::new(std::env::current_exe()?);
     command
@@ -521,7 +680,7 @@ fn spawn_picker() -> io::Result<()> {
             Ok(())
         });
     }
-    command.spawn().map(drop)
+    command.spawn()
 }
 
 pub fn run() -> io::Result<()> {
@@ -545,7 +704,7 @@ pub fn run() -> io::Result<()> {
     let workspace = std::env::var("HERDR_WORKSPACE_ID").map_err(io_err)?;
     // Held until exit: tells toggle and the picker which workspace's popup
     // is open, and that the open popup is Floax's.
-    let _claim = instances::claim_popup(&workspace)?;
+    let _claim = instances::claim_popup(&workspace, false)?;
     // Without a readable config, the backend's detach key still hides.
     let mut interceptor = Interceptor::new(
         keybindings::herdr_config()
@@ -594,17 +753,23 @@ pub fn run() -> io::Result<()> {
     let mut writer = master.lock().unwrap().take_writer().map_err(io_err)?;
     let mut stdin = io::stdin();
     let mut buf = [0u8; 2048];
-    loop {
+    'read: loop {
         let n = match stdin.read(&mut buf) {
             Ok(0) | Err(_) => break,
             Ok(n) => n,
         };
-        let out = match interceptor.feed(&buf[..n]) {
-            Ok(out) => out,
-            Err(Action::Hide) => break,
-            Err(Action::Picker) => {
-                open_picker_after_exit();
-                break;
+        let mut input = &buf[..n];
+        let out = loop {
+            match interceptor.feed(input) {
+                Ok(out) => break out,
+                Err(Action::Hide) => break 'read,
+                // Opening the picker closes this popup to free Herdr's popup
+                // slot. Until then, or when the open fails first, the shell
+                // stays up and gets the rest of the input.
+                Err(Action::Picker) => {
+                    open_picker();
+                    input = &[];
+                }
             }
         };
         if writer
@@ -682,6 +847,52 @@ mod tests {
     }
 
     #[test]
+    fn instances_binding_closes_the_picker_popup() {
+        let press = |code, modifiers| KeyEvent::new(code, modifiers);
+        let ctrl = |c| press(KeyCode::Char(c), KeyModifiers::CONTROL);
+        let key = |c| press(KeyCode::Char(c), KeyModifiers::NONE);
+        let cfg = format!(
+            "[keys]\nprefix = ['ctrl+b', 'ctrl+\\']\n{}\
+             [[keys.command]]\nkey = 'prefix+i'\ncommand = 'herdr-floax.instances'\n\
+             [[keys.command]]\nkey = 'alt+I'\ncommand = 'herdr-floax.instances'\n",
+            toggle("prefix+f")
+        );
+        let mut keys = PickerKeys::new(&toml::from_str(&cfg).unwrap());
+        assert!(!keys.closes(&ctrl('b')));
+        // The picker ignores a prefix, so ctrl+q or ctrl+j never acts as q or j.
+        assert!(keys.armed());
+        assert!(keys.closes(&key('i')));
+        assert!(!keys.armed());
+        // crossterm reports byte 0x1c, Herdr's ctrl+\, as Ctrl+4.
+        assert!(!keys.closes(&ctrl('4')));
+        assert!(keys.closes(&key('i')));
+        // crossterm reports Alt+Shift+i with an uppercase letter.
+        assert!(keys.closes(&press(
+            KeyCode::Char('I'),
+            KeyModifiers::ALT | KeyModifiers::SHIFT
+        )));
+        // `i` alone, the toggle binding, and a prefix followed by another
+        // key do not close it; the key after that prefix starts nothing.
+        assert!(!keys.closes(&key('i')));
+        assert!(!keys.closes(&ctrl('b')));
+        assert!(!keys.closes(&key('f')));
+        assert!(!keys.closes(&ctrl('b')));
+        assert!(!keys.closes(&key('j')));
+        assert!(!keys.armed());
+        assert!(!keys.closes(&key('i')));
+        // A prefix the instances binding does not use is still a prefix.
+        let mut keys = PickerKeys::new(
+            &toml::from_str(
+                "[keys]\nprefix = 'ctrl+q'\n\
+                 [[keys.command]]\nkey = 'alt+i'\ncommand = 'herdr-floax.instances'\n",
+            )
+            .unwrap(),
+        );
+        assert!(!keys.closes(&ctrl('q')));
+        assert!(keys.armed());
+    }
+
+    #[test]
     fn instances_binding_opens_the_picker() {
         let cfg = format!(
             "[keys]\nprefix = ['ctrl+b', 'ctrl+a']\n{}\
@@ -697,6 +908,16 @@ mod tests {
             );
         }
         assert_eq!(interceptor(&cfg).feed(b"\x02f"), Err(Action::Hide));
+        // The host keeps forwarding while the picker opens; the completed
+        // binding's prefix must not leak into the next key.
+        let mut host = interceptor(&cfg);
+        assert_eq!(host.feed(b"\x02"), Ok(Vec::new()));
+        assert_eq!(host.feed(b"i"), Err(Action::Picker));
+        assert_eq!(host.feed(b"x"), Ok(b"x".to_vec()));
+        // Input around the binding in the same read, and a focus report
+        // between its keys, still reach the shell, in order.
+        assert_eq!(host.feed(b"a\x02\x1b[Iib"), Err(Action::Picker));
+        assert_eq!(host.feed(b""), Ok(b"a\x1b[Ib".to_vec()));
         // Other plugins' bindings and unbound prefix keys reach the shell.
         assert_eq!(interceptor(&cfg).feed(b"\x02w"), Ok(b"\x02w".to_vec()));
         assert_eq!(interceptor(&cfg).feed(b"i"), Ok(b"i".to_vec()));

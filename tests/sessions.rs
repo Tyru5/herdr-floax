@@ -310,3 +310,18 @@ fn picker_keeps_selected_pane_fullscreen_after_teardown() {
     drop(pair.master);
     drain.join().unwrap();
 }
+
+#[test]
+fn navigation_helper_errors_are_plain_messages_for_the_picker() {
+    // The picker shows this stderr as its status line.
+    let output = Command::new(env!("CARGO_BIN_EXE_herdr-floax"))
+        .args(["--finish-popup-navigation", "w1", "/tmp", ""])
+        .env_remove("HERDR_SOCKET_PATH")
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&output.stderr),
+        "environment variable not found"
+    );
+}

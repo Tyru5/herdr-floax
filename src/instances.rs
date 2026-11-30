@@ -30,10 +30,14 @@ struct Record {
     backend: String,
 }
 
-/// Published by the popup host while it runs (see `claim_popup`).
+/// Published by the popup host, or the picker in a popup, while it runs
+/// (see `claim_popup`).
 #[derive(Debug, Deserialize, Serialize)]
 struct PopupRecord {
     workspace_id: String,
+    /// The open popup is the picker rather than a shell view.
+    #[serde(default)]
+    picker: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -315,9 +319,10 @@ fn use_popup(cfg: &Config) -> bool {
     }
 }
 
-/// Held by the popup host for its lifetime. While locked, a Floax popup is
-/// open (possibly hidden in its workspace), so a busy popup slot is ours.
-pub fn claim_popup(workspace: &str) -> io::Result<File> {
+/// Held by the popup host, or the picker in a popup, for its lifetime. While
+/// locked, a Floax popup is open (possibly hidden in its workspace), so a
+/// busy popup slot is ours.
+pub fn claim_popup(workspace: &str, picker: bool) -> io::Result<File> {
     let file = OpenOptions::new()
         .read(true)
         .write(true)
@@ -332,18 +337,26 @@ pub fn claim_popup(workspace: &str) -> io::Result<File> {
     (&file).write_all(
         serde_json::to_string(&PopupRecord {
             workspace_id: workspace.into(),
+            picker,
         })?
         .as_bytes(),
     )?;
     Ok(file)
 }
 
-/// The workspace whose Floax popup is open, if any.
-fn popup_workspace(dir: &Path) -> io::Result<Option<String>> {
+/// The open Floax popup, shell view or picker, if any.
+fn floax_popup(dir: &Path) -> io::Result<Option<PopupRecord>> {
     Ok(match read_record::<PopupRecord>(&dir.join("popup.json"))? {
-        Some((record, true)) => Some(record.workspace_id),
+        Some((record, true)) => Some(record),
         _ => None,
     })
+}
+
+/// The workspace whose Floax shell popup is open, if any.
+fn popup_workspace(dir: &Path) -> io::Result<Option<String>> {
+    Ok(floax_popup(dir)?
+        .filter(|record| !record.picker)
+        .map(|record| record.workspace_id))
 }
 
 /// Closes the open popup. Herdr's CLI has no command for `popup.close`.
@@ -397,22 +410,27 @@ fn show_popup(
     for env in [&cwd_env, &attach_env].into_iter().flatten() {
         args.extend(["--env", env]);
     }
-    // Herdr allows one popup per server. A Floax popup left open in another
-    // workspace stays there, hidden, and makes this open fail with ui_busy.
-    // Close it (its session survives) and retry until Herdr frees the slot.
-    // ui_busy also means Settings, copy mode, or another popup or dialog is
-    // up; never close those. popup.close names no popup, so a Floax popup
-    // replaced by another in the instant between check and close is the one
-    // case this cannot rule out.
+    open_popup(dir, &args)
+}
+
+/// Runs a `plugin pane open --placement popup` command. Herdr allows one
+/// popup per server. A Floax popup (a shell view left open, hidden, in
+/// another workspace, or the picker or popup host this replaces) makes the
+/// open fail with ui_busy. Close it (a shell's session survives) and retry
+/// until Herdr frees the slot. ui_busy also means Settings, copy mode, or
+/// another popup or dialog is up; never close those. popup.close names no
+/// popup, so a Floax popup replaced by another in the instant between check
+/// and close is the one case this cannot rule out.
+fn open_popup(dir: &Path, args: &[&str]) -> io::Result<()> {
     let busy = || io_err("Another Herdr popup or dialog is open. Close it and try again.");
     let mut closed = false;
     // Polls after our popup's host exited, while Herdr frees the slot.
     let mut after_exit = 0;
     for _ in 0..40 {
-        match call(&args)? {
+        match call(args)? {
             Ok(_) => return Ok(()),
             Err(error) if error["code"] == "ui_busy" => {
-                let ours = popup_workspace(dir)?.is_some();
+                let ours = floax_popup(dir)?.is_some();
                 if !closed {
                     if !ours {
                         return Err(busy());
@@ -713,6 +731,41 @@ pub fn toggle() -> io::Result<()> {
 }
 
 pub fn open_picker() -> io::Result<()> {
+    let dir = state_dir()?;
+    let cfg = Config::load();
+    if use_popup(&cfg) {
+        let (w, h) = cfg.size(true);
+        let (width, height) = (format!("{w}%"), format!("{h}%"));
+        // Popup processes get no HERDR_WORKSPACE_ID. The picker returns to
+        // this workspace to show a navigation error.
+        let workspace_env = std::env::var("HERDR_WORKSPACE_ID")
+            .ok()
+            .map(|workspace| format!("HERDR_WORKSPACE_ID={workspace}"));
+        let mut args = vec![
+            "plugin",
+            "pane",
+            "open",
+            "--plugin",
+            "herdr-floax",
+            "--entrypoint",
+            "instances",
+            "--placement",
+            "popup",
+            "--width",
+            &width,
+            "--height",
+            &height,
+        ];
+        if let Some(env) = &workspace_env {
+            args.extend(["--env", env]);
+        }
+        // Opened from the popup host, this closes the host to free the slot.
+        return open_popup(&dir, &args);
+    }
+    // A Floax popup, which split mode still reveals, would cover the split.
+    if floax_popup(&dir)?.is_some() {
+        close_popup()?;
+    }
     let result = api(&[
         "plugin",
         "pane",
@@ -749,7 +802,8 @@ fn show_window(fresh: &Instance, window: &Window) -> io::Result<()> {
     Ok(())
 }
 
-fn navigate(instance: &Instance, window: Option<&Window>) -> io::Result<()> {
+/// `picker_in_popup`: the picker runs in a popup, so it has no pane.
+fn navigate(instance: &Instance, window: Option<&Window>, picker_in_popup: bool) -> io::Result<()> {
     // Refresh before acting: the selected session or its view may have exited.
     let fresh = load_inventory()?
         .into_iter()
@@ -793,19 +847,21 @@ fn navigate(instance: &Instance, window: Option<&Window>) -> io::Result<()> {
         let cfg = Config::load();
         if let Some(pane) = floating_panes(panes, &dir).first() {
             text(pane, "pane_id")?.into()
+        } else if picker_in_popup {
+            // The picker holds Herdr's one popup slot. Closing it to open the
+            // session's popup ends this process, so a helper does both.
+            return run_helper(&[
+                "--finish-popup-navigation",
+                &fresh.workspace_id,
+                &fresh.cwd,
+                attach.unwrap_or_default(),
+            ]);
         } else if popup || use_popup(&cfg) {
             // A popup shows only in the workspace active when it opened. An
             // open Floax popup reappears when its workspace is focused again.
             api(&["workspace", "focus", &fresh.workspace_id])?;
             if !popup {
-                if let Err(error) = show_popup(&cfg, &dir, &fresh.workspace_id, &fresh.cwd, attach)
-                {
-                    // Return to the picker so the error is visible.
-                    if let Ok(origin) = std::env::var("HERDR_WORKSPACE_ID") {
-                        let _ = api(&["workspace", "focus", &origin]);
-                    }
-                    return Err(error);
-                }
+                show_popup(&cfg, &dir, &fresh.workspace_id, &fresh.cwd, attach)?;
             }
             // The picker exits next, which closes its split under the popup.
             return Ok(());
@@ -816,10 +872,20 @@ fn navigate(instance: &Instance, window: Option<&Window>) -> io::Result<()> {
             open_floating(text(target, "pane_id")?, &fresh.cwd, &dir, attach)?
         }
     };
-    let mut command = Command::new(std::env::current_exe()?);
-    command.args(["--finish-navigation", &target]);
+    if picker_in_popup {
+        // The picker exits next, which closes its popup over the pane.
+        return focus_pane(&target);
+    }
     // Herdr kills the picker's entire OS session on close. The helper must
     // survive that close to zoom AFTER split removal clears the tab's zoom.
+    run_helper(&["--finish-navigation", &target])
+}
+
+/// Runs this binary with `args` in its own OS session, so it survives the
+/// picker closing, and waits for it.
+fn run_helper(args: &[&str]) -> io::Result<()> {
+    let mut command = Command::new(std::env::current_exe()?);
+    command.args(args);
     // SAFETY: setsid is async-signal-safe; no allocations or locks after fork.
     unsafe {
         command.pre_exec(|| {
@@ -844,6 +910,26 @@ pub fn finish_navigation(target: &str) -> io::Result<()> {
     // process-exit polling: those can race Herdr's asynchronous pane cleanup.
     api(&["plugin", "pane", "close", &picker])?;
     focus_pane(target)
+}
+
+/// Opens `workspace`'s popup from a picker in a popup, which `open_popup`
+/// closes to free Herdr's popup slot. `attach` is empty for the root session.
+pub fn finish_popup_navigation(workspace: &str, cwd: &str, attach: &str) -> io::Result<()> {
+    let dir = state_dir()?;
+    // A popup shows only in the workspace active when it opened.
+    let result = api(&["workspace", "focus", workspace]).and_then(|_| {
+        let attach = (!attach.is_empty()).then_some(attach);
+        show_popup(&Config::load(), &dir, workspace, cwd, attach)
+    });
+    if let Err(error) = &result {
+        // The picker shows the error while it is still open; after it
+        // closed, only a toast can. Unsure, show the toast.
+        if !floax_popup(&dir).is_ok_and(|popup| popup.is_some_and(|p| p.picker)) {
+            notify(&error.to_string());
+            return Ok(());
+        }
+    }
+    result
 }
 
 fn clean(text: &str) -> String {
@@ -887,16 +973,27 @@ fn window_line(instance: &Instance, child: usize) -> Line<'static> {
     ])
 }
 
-fn draw_picker(frame: &mut Frame, instances: &[Instance], state: &mut ListState, message: &str) {
+/// `framed`: Herdr already frames a popup, so the picker draws no border.
+fn draw_picker(
+    frame: &mut Frame,
+    instances: &[Instance],
+    state: &mut ListState,
+    message: &str,
+    framed: bool,
+) {
     let area = frame.area();
     let title = if message.is_empty() {
         format!(" Floax · {} running sessions ", instances.len())
     } else {
         " Floax · refresh needed ".into()
     };
-    let block = Block::bordered()
-        .title(title)
-        .title_bottom(" ↑↓/jk select · Enter jump/reattach · r refresh · Esc close ");
+    let block = if framed {
+        Block::new()
+    } else {
+        Block::bordered()
+    }
+    .title(title)
+    .title_bottom(" ↑↓/jk select · Enter jump/reattach · r refresh · Esc close ");
     let inner = block.inner(area);
     frame.render_widget(block, area);
     let [list, status] = Layout::vertical([Constraint::Min(0), Constraint::Length(2)]).areas(inner);
@@ -949,6 +1046,27 @@ fn draw_picker(frame: &mut Frame, instances: &[Instance], state: &mut ListState,
 }
 
 pub fn picker() -> io::Result<()> {
+    // Herdr gives popup processes no pane ID.
+    let in_popup = std::env::var_os("HERDR_PANE_ID").is_none();
+    // Without one from the opener, the popup's invocation context has it.
+    let origin = std::env::var("HERDR_WORKSPACE_ID")
+        .ok()
+        .filter(|workspace| !workspace.is_empty())
+        .or_else(|| {
+            let context = std::env::var("HERDR_PLUGIN_CONTEXT_JSON").ok()?;
+            let context: Value = serde_json::from_str(&context).ok()?;
+            context["workspace_id"].as_str().map(String::from)
+        });
+    // Held until exit, so opening a popup from here may close the picker.
+    // Waits for a popup host this replaces to exit, so the list below
+    // shows its session as detached.
+    // A popup that closes before drawing shows nothing, so use a toast.
+    let _claim = in_popup
+        .then(|| claim_popup(origin.as_deref().unwrap_or_default(), true))
+        .transpose()
+        .inspect_err(|error| notify(&error.to_string()))?;
+    // Outside a popup, Herdr handles the instances binding itself.
+    let mut keys = in_popup.then(crate::popup::PickerKeys::load);
     // Keep API failures visible, rather than turning them into an empty count.
     let initial = load_inventory();
     let mut message = initial
@@ -967,12 +1085,20 @@ pub fn picker() -> io::Result<()> {
     let result = (|| -> io::Result<()> {
         let mut terminal = Terminal::new(CrosstermBackend::new(io::stdout()))?;
         loop {
-            terminal.draw(|f| draw_picker(f, &instances, &mut state, &message))?;
+            terminal.draw(|f| draw_picker(f, &instances, &mut state, &message, in_popup))?;
             let Event::Key(key) = event::read()? else {
                 continue;
             };
             if key.kind == KeyEventKind::Release {
                 continue;
+            }
+            if let Some(keys) = keys.as_mut() {
+                if keys.closes(&key) {
+                    break;
+                }
+                if keys.armed() {
+                    continue;
+                }
             }
             match key.code {
                 KeyCode::Esc | KeyCode::Char('q') => break,
@@ -997,9 +1123,16 @@ pub fn picker() -> io::Result<()> {
                 KeyCode::Enter => {
                     if let Some(&(n, child)) = state.selected().and_then(|n| entries.get(n)) {
                         let i = &instances[n];
-                        match navigate(i, child.map(|c| &i.windows[c])) {
+                        match navigate(i, child.map(|c| &i.windows[c]), in_popup) {
                             Ok(()) => break,
-                            Err(error) => message = error.to_string(),
+                            Err(error) => {
+                                // Navigation may have left this workspace;
+                                // return so the error is visible.
+                                if let Some(origin) = &origin {
+                                    let _ = api(&["workspace", "focus", origin]);
+                                }
+                                message = error.to_string();
+                            }
                         }
                     }
                 }

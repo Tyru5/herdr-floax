@@ -86,6 +86,17 @@ fn shell_command() -> CommandBuilder {
     cmd
 }
 
+/// The picker shows a navigation helper's stderr, so print the plain
+/// message rather than main's `Error: Custom { .. }`.
+fn helper_exit(result: std::io::Result<()>) -> std::io::Result<()> {
+    if let Err(error) = result {
+        // The picker may have closed its end of the pipe; never panic on it.
+        let _ = write!(std::io::stderr(), "{error}");
+        std::process::exit(1);
+    }
+    Ok(())
+}
+
 fn main() -> std::io::Result<()> {
     match std::env::args().nth(1).as_deref() {
         Some("--install-keybindings") => return keybindings::install(),
@@ -102,7 +113,15 @@ fn main() -> std::io::Result<()> {
             let target = std::env::args()
                 .nth(2)
                 .ok_or_else(|| io_err("Missing destination pane"))?;
-            return instances::finish_navigation(&target);
+            return helper_exit(instances::finish_navigation(&target));
+        }
+        Some("--finish-popup-navigation") => {
+            let arg = |n| std::env::args().nth(n).unwrap_or_default();
+            return helper_exit(instances::finish_popup_navigation(
+                &arg(2),
+                &arg(3),
+                &arg(4),
+            ));
         }
         Some("--session-key") => {
             println!("{}", instances::session_key()?);

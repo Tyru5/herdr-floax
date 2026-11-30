@@ -13,7 +13,8 @@ zoomed split that draws its own box (see [Display modes](#display-modes)).
 shell sessions in the connected Herdr server, including dismissed sessions,
 with each workspace's name and ID, open/detached state, backend, and launch
 directory. Use **↑/↓** or **j/k** to select, **Enter** to jump or reattach,
-**r** to refresh, and **Esc** or **q** to close. The directory is where the
+**r** to refresh, and **Esc** or **q** to close (in popup mode,
+`prefix+i` again also closes it). The directory is where the
 session started, not necessarily the shell's current directory.
 
 With the tmux backend, extra windows (`C-b c`) and extra sessions (`C-b :new`)
@@ -43,7 +44,7 @@ Set `mode` in `floax.conf` (or `HERDR_FLOAX_MODE`):
   them instead: it reads `keys.prefix` (one key or a list) and your
   `herdr-floax.toggle` and `herdr-floax.instances` bindings from
   `~/.config/herdr/config.toml`. The toggle binding hides the popup; the
-  instances binding hides it and opens the picker. Every other key, including
+  instances binding replaces it with the picker. Every other key, including
   other prefix combinations, reaches the shell unchanged. This works whether the
   app inside uses legacy keys, the kitty keyboard protocol, or
   modifyOtherKeys. The backend's own detach key (`Ctrl-\` for dtach and
@@ -71,9 +72,13 @@ Set `mode` in `floax.conf` (or `HERDR_FLOAX_MODE`):
   `ui.toast.delivery` is not `off`).
 - **All clients:** like every herdr popup, it shows on every attached client
   and takes input from each of them.
-- **Picker:** a popup has no pane, so the picker marks a session `open` while
-  its popup exists, even hidden. Selecting it focuses that workspace, which
-  shows the popup; selecting a detached session opens its popup there. A
+- **Picker:** the picker opens in a popup too, at the same size. It takes
+  herdr's one popup slot, so opening it closes a Floax popup (the shell keeps
+  running) and lists that session as `detached`. Like
+  the shell popup, it receives every key, so it reads your instances binding
+  the same way: pressing it again closes the picker, as do **Esc** and **q**.
+  After the prefix, any other key keeps its usual picker meaning. Selecting a detached session closes the
+  picker, focuses that session's workspace, and opens its popup there. A
   session's existing view is reused whichever mode is set, so a split view
   left from split mode or Floax 0.4 is focused rather than duplicated.
 - **Leftover split view:** in popup mode, toggling from inside that split view
@@ -117,8 +122,8 @@ constraint.
 - **Backdrop:** see [Limitations](#limitations) — the area around the box uses
   your terminal background, not your live panes dimmed behind it.
 
-The picker uses the same split-then-zoom approach, so it works without the
-newer Herdr popup API. It never creates a shell just by opening the list.
+In split mode the picker uses the same split-then-zoom approach, so it works
+without the newer Herdr popup API. It never creates a shell just by opening the list.
 Selecting an open session focuses and maximizes its pane. Selecting a detached
 session opens a view in its original workspace and reattaches the running
 shell. Closing the picker removes only its temporary split.
