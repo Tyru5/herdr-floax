@@ -9,6 +9,14 @@ persists across toggles. On herdr 0.7.4 or newer it opens in herdr's native
 popup, floating over your live workspace; on older herdr it falls back to a
 zoomed split that draws its own box (see [Display modes](#display-modes)).
 
+![Floax floating shell open over a herdr workspace after install (prefix+f)](docs/screenshots/floating-shell.png)
+
+**Demo:** open with `prefix+f`, hide it while a build keeps running, bring it
+back, then jump to another workspace's detached shell with `prefix+i`
+([MP4](docs/media/demo.mp4)).
+
+![herdr-floax demo: toggle, persistence, and the instance picker](docs/media/demo.gif)
+
 **`prefix+i` opens the instance picker.** It shows the total number of running
 shell sessions in the connected Herdr server, including dismissed sessions,
 with each workspace's name and ID, open/detached state, backend, and launch
