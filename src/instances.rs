@@ -376,20 +376,28 @@ fn close_popup() -> io::Result<()> {
 
 /// Opens the Floax popup for `workspace`, which must be the focused
 /// workspace: Herdr shows a popup only in the workspace active when it opened.
+/// A popup cannot change size once open, so while `resizing` it fills the
+/// terminal area and the host draws the box being resized inside it.
 fn show_popup(
     cfg: &Config,
     dir: &Path,
     workspace: &str,
     cwd: &str,
     attach: Option<&str>,
+    resizing: bool,
 ) -> io::Result<()> {
-    let (w, h) = cfg.size(true);
+    let (w, h) = if resizing {
+        (100, 100)
+    } else {
+        cfg.shown_size(true)
+    };
     let (width, height) = (format!("{w}%"), format!("{h}%"));
     // Popup processes get no HERDR_WORKSPACE_ID; pass it explicitly.
     let workspace_env = format!("HERDR_WORKSPACE_ID={workspace}");
     // Omitted when unknown, so the popup host falls back to the context.
     let cwd_env = (!cwd.is_empty()).then(|| format!("HERDR_FLOAX_CWD={cwd}"));
     let attach_env = attach.map(|session| format!("HERDR_FLOAX_ATTACH={session}"));
+    let resizing_env = resizing.then(|| "HERDR_FLOAX_RESIZING=1".to_string());
     let mut args = vec![
         "plugin",
         "pane",
@@ -407,10 +415,110 @@ fn show_popup(
         "--env",
         &workspace_env,
     ];
-    for env in [&cwd_env, &attach_env].into_iter().flatten() {
+    for env in [&cwd_env, &attach_env, &resizing_env].into_iter().flatten() {
         args.extend(["--env", env]);
     }
     open_popup(dir, &args)
+}
+
+/// Replaces the open popup with one at the saved size (or filling the area
+/// while `resizing`). Run detached by the popup host, which this closes; the
+/// detached session keeps the shell running.
+pub fn reopen_popup(resizing: bool) -> io::Result<()> {
+    let workspace = std::env::var("HERDR_WORKSPACE_ID").map_err(io_err)?;
+    let cwd = std::env::var("HERDR_FLOAX_CWD").unwrap_or_default();
+    show_popup(
+        &Config::load(),
+        &state_dir()?,
+        &workspace,
+        &cwd,
+        None,
+        resizing,
+    )
+}
+
+/// Published by a view host while it runs, so the fullscreen action can
+/// signal it.
+#[derive(Debug, Deserialize, Serialize)]
+struct ViewRecord {
+    pid: i32,
+}
+
+fn view_path(dir: &Path, workspace: &str) -> PathBuf {
+    dir.join(format!("view-{}.json", key(workspace)))
+}
+
+/// Records this process as `workspace`'s view for its lifetime. A popup
+/// reopened at a new size starts before the one it replaces exits, so this
+/// waits for that one's record in the background.
+pub fn claim_view(workspace: &str) {
+    let Ok(path) = state_dir().map(|dir| view_path(&dir, workspace)) else {
+        return;
+    };
+    std::thread::spawn(move || {
+        for _ in 0..50 {
+            if let Ok(mut file) = lock(&path) {
+                let record = serde_json::to_string(&ViewRecord {
+                    pid: std::process::id() as i32,
+                });
+                if file.set_len(0).is_ok() {
+                    let _ = file.write_all(record.unwrap_or_default().as_bytes());
+                }
+                // Held until the process exits.
+                std::mem::forget(file);
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    });
+}
+
+/// The `herdr-floax.fullscreen` action: toggles the open view of this
+/// workspace, or opens one fullscreen. Inside a popup the host handles the
+/// binding itself, so this runs for split views and the CLI.
+pub fn fullscreen() -> io::Result<()> {
+    let dir = state_dir()?;
+    let workspace = match std::env::var("HERDR_WORKSPACE_ID") {
+        Ok(workspace) => workspace,
+        Err(_) => text(&api(&["pane", "current"])?["pane"], "workspace_id")?.into(),
+    };
+    let split = || -> io::Result<Option<Value>> {
+        let result = api(&["pane", "list", "--workspace", &workspace])?;
+        Ok(floating_panes(array(&result, "panes")?, &dir)
+            .into_iter()
+            .next())
+    };
+    // A split view publishes its record from a thread just after it opens,
+    // so a press right after opening waits briefly for it.
+    let mut waits = 0;
+    loop {
+        if let Some((record, true)) = read_record::<ViewRecord>(&view_path(&dir, &workspace))? {
+            // SAFETY: kill only sends a signal; the record's lock shows the
+            // process is still the view that wrote it.
+            if unsafe { libc::kill(record.pid, libc::SIGUSR1) } == 0 {
+                // A split view the user focused away from is no longer
+                // zoomed; show it, as the toggle does. A popup in this
+                // workspace takes the binding itself, so this is a split
+                // view or the CLI.
+                if let Some(pane) = split()? {
+                    if pane["focused"] != true {
+                        focus_pane(text(&pane, "pane_id")?)?;
+                    }
+                }
+                return Ok(());
+            }
+        }
+        waits += 1;
+        if waits > 10 || (waits == 1 && split()?.is_none()) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    toggle_with(true)
+}
+
+pub fn toggle() -> io::Result<()> {
+    toggle_with(false)
 }
 
 /// Runs a `plugin pane open --placement popup` command. Herdr allows one
@@ -659,7 +767,12 @@ fn open_floating(target: &str, cwd: &str, dir: &Path, attach: Option<&str>) -> i
     Ok(text(pane, "pane_id")?.into())
 }
 
-pub fn toggle() -> io::Result<()> {
+/// `open_fullscreen`: the fullscreen action with no view to signal. It
+/// only opens a view, fullscreen; a view it could not signal, such as one
+/// started before Floax had fullscreen, is left alone.
+fn toggle_with(open_fullscreen: bool) -> io::Result<()> {
+    let old_view =
+        || io_err("This Floax window cannot go fullscreen. Hide and reopen it, then try again.");
     let dir = state_dir()?;
     let current = api(&["pane", "current"])?;
     let workspace = std::env::var("HERDR_WORKSPACE_ID")
@@ -673,21 +786,58 @@ pub fn toggle() -> io::Result<()> {
     // An open popup is dismissed in either mode. While it shows, its host
     // handles the toggle key, so normally only the CLI reaches this.
     if popup_workspace(&dir)?.as_deref() == Some(workspace.as_str()) {
-        return close_popup();
+        return if open_fullscreen {
+            Err(old_view())
+        } else {
+            close_popup()
+        };
     }
     let result = api(&["pane", "list", "--workspace", &workspace])?;
     let panes = array(&result, "panes")?;
     let split = floating_panes(panes, &dir).into_iter().next();
+    if !open_fullscreen {
+        return show_or_hide(&dir, &workspace, &current, panes, split.as_ref());
+    }
+    if split.is_some() {
+        return Err(old_view());
+    }
+    // Saved before the open, since the view reads it as it starts; put
+    // back if the open fails, so later opens are not fullscreen.
+    let path =
+        crate::config::Saved::path().ok_or_else(|| io_err("HERDR_PLUGIN_STATE_DIR is unset"))?;
+    let before = crate::config::Saved::load_from(Some(&path));
+    let full = crate::config::Saved {
+        fullscreen: true,
+        ..before.clone()
+    };
+    full.store(&path)?;
+    let result = show_or_hide(&dir, &workspace, &current, panes, None);
+    // Unless another view saved a change meanwhile.
+    if result.is_err() && crate::config::Saved::load_from(Some(&path)) == full {
+        let _ = before.store(&path);
+    }
+    result
+}
+
+/// Opens, focuses, or dismisses `workspace`'s view: `split` is its split
+/// view, if any. Run under the toggle lock.
+fn show_or_hide(
+    dir: &Path,
+    workspace: &str,
+    current: &Value,
+    panes: &[Value],
+    split: Option<&Value>,
+) -> io::Result<()> {
     // A plain shell lives only as long as its view, so a split view hosting
     // one keeps working as a split; a popup could not take over its session.
     let plain = split.is_some()
-        && read_record::<Record>(&dir.join(format!("session-{}.json", key(&workspace))))?
+        && read_record::<Record>(&dir.join(format!("session-{}.json", key(workspace))))?
             .is_some_and(|(record, locked)| locked && record.backend == "plain");
     let cfg = Config::load();
     if !plain && use_popup(&cfg) {
         // A split view left by split mode or Floax 0.4 becomes a popup. When
         // invoked from it, closing it is the dismissal.
-        if let Some(pane) = &split {
+        if let Some(pane) = split {
             let id = text(pane, "pane_id")?;
             if current["pane"]["pane_id"] == pane["pane_id"] {
                 return api(&["plugin", "pane", "close", id]).map(drop);
@@ -698,15 +848,15 @@ pub fn toggle() -> io::Result<()> {
             .find(|p| p["focused"] == true)
             .and_then(|p| p["cwd"].as_str())
             .unwrap_or("");
-        show_popup(&cfg, &dir, &workspace, cwd, None)?;
+        show_popup(&cfg, dir, workspace, cwd, None, false)?;
         // Close the split view only once the popup has replaced it, so a
         // failed open leaves it in place. Its session survives the close.
-        if let Some(pane) = &split {
+        if let Some(pane) = split {
             api(&["plugin", "pane", "close", text(pane, "pane_id")?])?;
         }
         return Ok(());
     }
-    if let Some(pane) = &split {
+    if let Some(pane) = split {
         let id = text(pane, "pane_id")?;
         if pane["focused"] == true {
             api(&["plugin", "pane", "close", id])?;
@@ -722,7 +872,7 @@ pub fn toggle() -> io::Result<()> {
         let id = open_floating(
             text(target, "pane_id")?,
             target["cwd"].as_str().unwrap_or(""),
-            &dir,
+            dir,
             None,
         )?;
         focus_pane(&id)?;
@@ -734,7 +884,7 @@ pub fn open_picker() -> io::Result<()> {
     let dir = state_dir()?;
     let cfg = Config::load();
     if use_popup(&cfg) {
-        let (w, h) = cfg.size(true);
+        let (w, h) = cfg.shown_size(true);
         let (width, height) = (format!("{w}%"), format!("{h}%"));
         // Popup processes get no HERDR_WORKSPACE_ID. The picker returns to
         // this workspace to show a navigation error.
@@ -861,7 +1011,7 @@ fn navigate(instance: &Instance, window: Option<&Window>, picker_in_popup: bool)
             // open Floax popup reappears when its workspace is focused again.
             api(&["workspace", "focus", &fresh.workspace_id])?;
             if !popup {
-                show_popup(&cfg, &dir, &fresh.workspace_id, &fresh.cwd, attach)?;
+                show_popup(&cfg, &dir, &fresh.workspace_id, &fresh.cwd, attach, false)?;
             }
             // The picker exits next, which closes its split under the popup.
             return Ok(());
@@ -919,7 +1069,7 @@ pub fn finish_popup_navigation(workspace: &str, cwd: &str, attach: &str) -> io::
     // A popup shows only in the workspace active when it opened.
     let result = api(&["workspace", "focus", workspace]).and_then(|_| {
         let attach = (!attach.is_empty()).then_some(attach);
-        show_popup(&Config::load(), &dir, workspace, cwd, attach)
+        show_popup(&Config::load(), &dir, workspace, cwd, attach, false)
     });
     if let Err(error) = &result {
         // The picker shows the error while it is still open; after it
@@ -1210,12 +1360,16 @@ mod tests {
         assert!(inventory(&dir, &workspaces, &[], &[]).unwrap().is_empty());
     }
 
+    /// Held by tests that set process-wide environment variables.
+    static ENV: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn busy_popup_slot_is_closed_only_when_it_is_floax() {
         use std::os::unix::fs::PermissionsExt;
         use std::os::unix::net::UnixListener;
         use std::sync::{Arc, Mutex};
 
+        let _env = ENV.lock().unwrap_or_else(|e| e.into_inner());
         let temp = tempfile::tempdir().unwrap();
         let dir = temp.path().to_owned();
         // Fake Herdr: the popup slot is busy until the `free` file exists.
@@ -1253,7 +1407,7 @@ mod tests {
         }
         std::env::set_var("HERDR_BIN_PATH", &bin);
         std::env::set_var("HERDR_SOCKET_PATH", &socket);
-        let open = || show_popup(&Config::default(), &dir, "w2", "/tmp", None);
+        let open = || show_popup(&Config::default(), &dir, "w2", "/tmp", None, false);
         let claim = || {
             let mut file = lock(&dir.join("popup.json")).unwrap();
             file.write_all(br#"{"workspace_id":"w1"}"#).unwrap();
@@ -1284,6 +1438,53 @@ mod tests {
         assert!(error.to_string().contains("Another Herdr popup"), "{error}");
         assert_eq!(*closes.lock().unwrap(), 2);
         assert!(started.elapsed() < Duration::from_millis(1500));
+    }
+
+    #[test]
+    fn fullscreen_action_keeps_the_saved_state_when_the_open_fails() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let _env = ENV.lock().unwrap_or_else(|e| e.into_inner());
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().to_owned();
+        // Fake Herdr: one workspace with one shell pane; opening fails.
+        let bin = dir.join("herdr");
+        fs::write(
+            &bin,
+            "#!/bin/sh\ncase \"$1 $2\" in\n\
+             'pane current') echo '{\"result\":{\"pane\":{\"pane_id\":\"w9:p1\",\"workspace_id\":\"w9\"}}}' ;;\n\
+             'pane list') echo '{\"result\":{\"panes\":[{\"pane_id\":\"w9:p1\",\"focused\":true,\"cwd\":\"/tmp\"}]}}' ;;\n\
+             *) echo '{\"error\":{\"code\":\"boom\",\"message\":\"no\"}}' >&2; exit 1 ;;\n\
+             esac\n",
+        )
+        .unwrap();
+        fs::set_permissions(&bin, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::write(dir.join("herdr.sock"), "").unwrap();
+        std::env::set_var("HERDR_BIN_PATH", &bin);
+        std::env::set_var("HERDR_SOCKET_PATH", dir.join("herdr.sock"));
+        std::env::set_var("HERDR_PLUGIN_STATE_DIR", &dir);
+        std::env::set_var("HERDR_WORKSPACE_ID", "w9");
+        std::env::set_var("HERDR_FLOAX_MODE", "popup");
+        let saved = crate::config::Saved {
+            width_pct: Some(60),
+            height_pct: None,
+            fullscreen: false,
+        };
+        saved.store(&dir.join("view.json")).unwrap();
+        assert!(fullscreen().is_err());
+        assert_eq!(
+            crate::config::Saved::load_from(Some(&dir.join("view.json"))),
+            saved
+        );
+        for var in [
+            "HERDR_BIN_PATH",
+            "HERDR_SOCKET_PATH",
+            "HERDR_PLUGIN_STATE_DIR",
+            "HERDR_WORKSPACE_ID",
+            "HERDR_FLOAX_MODE",
+        ] {
+            std::env::remove_var(var);
+        }
     }
 
     #[test]

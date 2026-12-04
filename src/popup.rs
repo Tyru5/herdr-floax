@@ -1,13 +1,11 @@
-//! Popup mode: hosts the floating shell in Herdr's native session-modal popup
-//! (Herdr 0.7.4+), which floats over the live workspace.
-//!
-//! A popup receives every key, including Herdr's prefix, so Floax's bindings
-//! never reach Herdr while the popup is open. This host forwards bytes both
-//! ways and watches for the toggle and instances bindings itself, read from
-//! Herdr's config. On the toggle binding the host exits, which closes the
-//! popup; on the instances binding it opens the picker, which takes the
-//! popup's place. The detached session (dtach/abduco/tmux) keeps the shell
-//! running.
+//! Popup-mode key handling. Herdr's native session-modal popup (Herdr
+//! 0.7.4+) floats over the live workspace and receives every key, including
+//! Herdr's prefix, so Floax's bindings never reach Herdr while the popup is
+//! open. The view host (`view.rs`) watches for the toggle, instances, and
+//! fullscreen bindings itself, read from Herdr's config. On the toggle
+//! binding the host exits, which closes the popup; on the instances binding
+//! it opens the picker, which takes the popup's place. The detached session
+//! (dtach/abduco/tmux) keeps the shell running.
 //!
 //! Keys arrive in whatever encoding the app inside requested: legacy bytes,
 //! kitty keyboard protocol (`CSI 98;5u`), or xterm modifyOtherKeys
@@ -17,16 +15,12 @@
 //! replies, and bracketed pastes are input but not key presses, so they never
 //! complete or cancel the binding.
 
-use std::io::{self, Read, Write};
+use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
-use portable_pty::{native_pty_system, PtySize};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use serde_json::Value;
 
-use crate::{instances, io_err, keybindings};
+use crate::{instances, keybindings};
 
 /// Modifier bits, as in the kitty keyboard protocol.
 const SHIFT: u8 = 1;
@@ -37,23 +31,23 @@ const HYPER: u8 = 16;
 
 /// Special keys, using the kitty keyboard protocol's key codes.
 const TAB: u32 = 9;
-const ENTER: u32 = 13;
-const ESC: u32 = 27;
+pub(crate) const ENTER: u32 = 13;
+pub(crate) const ESC: u32 = 27;
 const BACKSPACE: u32 = 127;
-const LEFT: u32 = 57350;
-const RIGHT: u32 = 57351;
-const UP: u32 = 57352;
-const DOWN: u32 = 57353;
+pub(crate) const LEFT: u32 = 57350;
+pub(crate) const RIGHT: u32 = 57351;
+pub(crate) const UP: u32 = 57352;
+pub(crate) const DOWN: u32 = 57353;
 const F1: u32 = 57364;
 
-const PASTE_START: &[u8] = b"\x1b[200~";
-const PASTE_END: &[u8] = b"\x1b[201~";
+pub(crate) const PASTE_START: &[u8] = b"\x1b[200~";
+pub(crate) const PASTE_END: &[u8] = b"\x1b[201~";
 
 /// One key with modifiers. Letters are lowercase, with Shift as a modifier.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Chord {
-    key: u32,
-    mods: u8,
+pub(crate) struct Chord {
+    pub(crate) key: u32,
+    pub(crate) mods: u8,
     /// The key's shifted character, when the terminal reports it (kitty's
     /// alternate key). Herdr matches shifted punctuation with it.
     shifted: Option<u32>,
@@ -163,12 +157,14 @@ fn parse_chord(text: &str) -> Option<Chord> {
 
 /// What a completed key sequence does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Action {
+pub(crate) enum Action {
     /// `herdr-floax.toggle`: hide the popup.
     Hide,
     /// `herdr-floax.instances`: open the picker, which replaces the popup, as
     /// the binding does outside the popup.
     Picker,
+    /// `herdr-floax.fullscreen`: toggle fullscreen.
+    Fullscreen,
 }
 
 /// One string or a list of strings, as Herdr's config allows.
@@ -192,9 +188,10 @@ fn prefixes(config: &toml::Table) -> Vec<Chord> {
     prefixes.iter().filter_map(|p| parse_chord(p)).collect()
 }
 
-/// Key sequences the host acts on: each `herdr-floax.toggle` and
-/// `herdr-floax.instances` binding, expanded once per configured prefix key.
-fn triggers(config: &toml::Table) -> Vec<(Action, Vec<Chord>)> {
+/// Key sequences the host acts on: each `herdr-floax.toggle`,
+/// `herdr-floax.instances`, and `herdr-floax.fullscreen` binding, expanded
+/// once per configured prefix key.
+pub(crate) fn triggers(config: &toml::Table) -> Vec<(Action, Vec<Chord>)> {
     let keys = config.get("keys");
     let prefixes = prefixes(config);
     let bindings = keys
@@ -207,6 +204,7 @@ fn triggers(config: &toml::Table) -> Vec<(Action, Vec<Chord>)> {
         let action = match binding.get("command").and_then(toml::Value::as_str) {
             Some("herdr-floax.toggle") => Action::Hide,
             Some("herdr-floax.instances") => Action::Picker,
+            Some("herdr-floax.fullscreen") => Action::Fullscreen,
             _ => continue,
         };
         for key in strings(binding.get("key")) {
@@ -228,7 +226,7 @@ fn triggers(config: &toml::Table) -> Vec<(Action, Vec<Chord>)> {
 /// ESC-prefixed (Alt) byte, a UTF-8 character, or a single byte. Herdr writes
 /// each key in one write, so a sequence cut off at the end of a read is taken
 /// as is rather than buffered, which would delay a lone Escape.
-fn token_len(buf: &[u8]) -> usize {
+pub(crate) fn token_len(buf: &[u8]) -> usize {
     let rest = buf.len();
     match buf {
         [] => 0,
@@ -274,7 +272,7 @@ fn token_len(buf: &[u8]) -> usize {
 /// input that is not a key press (releases, modifier-only keys, mouse and
 /// focus reports, terminal replies).
 #[derive(Debug, PartialEq)]
-enum Key {
+pub(crate) enum Key {
     Press(Chord),
     Other,
     Input,
@@ -299,6 +297,44 @@ fn legacy(b: u8) -> Option<Chord> {
     Some(Chord::new(key, mods))
 }
 
+/// An SGR mouse report cut off at the end of a read, such as `CSI <0;16;1`.
+fn partial_mouse(token: &[u8]) -> bool {
+    token
+        .strip_prefix(b"\x1b[<")
+        .is_some_and(|rest| rest.iter().all(|b| b.is_ascii_digit() || *b == b';'))
+}
+
+/// A kitty-protocol key event that is input but not a key press: a release,
+/// such as `CSI 106;1:3u` or `CSI 1;1:3D`, or a modifier key's press. Returns
+/// its key code (arrows as `LEFT` and so on, other finals as 0).
+pub(crate) fn kitty_key_input(token: &[u8]) -> Option<u32> {
+    let (last, params) = token.strip_prefix(b"\x1b[")?.split_last()?;
+    if !b"u~ABCDEFHPQRSZ".contains(last) {
+        return None;
+    }
+    let mut fields = params.split(|&b| b == b';');
+    let number = |field: &[u8]| -> Option<u32> {
+        std::str::from_utf8(field.split(|&b| b == b':').next()?)
+            .ok()?
+            .parse()
+            .ok()
+    };
+    let first = fields.next().and_then(number);
+    let release = fields
+        .next()
+        .and_then(|field| field.split(|&b| b == b':').nth(1))
+        == Some(b"3");
+    let key = match last {
+        b'u' => first?,
+        b'A' => UP,
+        b'B' => DOWN,
+        b'C' => RIGHT,
+        b'D' => LEFT,
+        _ => 0,
+    };
+    (release || (*last == b'u' && (57441..=57454).contains(&key))).then_some(key)
+}
+
 /// A key press, unless the kitty event type is a release.
 fn press(key: u32, modifiers: Option<u32>, event: Option<u32>, shifted: Option<u32>) -> Key {
     if event == Some(3) || (57441..=57454).contains(&key) {
@@ -311,7 +347,7 @@ fn press(key: u32, modifiers: Option<u32>, event: Option<u32>, shifted: Option<u
     Key::Press(chord)
 }
 
-fn decode(token: &[u8]) -> Key {
+pub(crate) fn decode(token: &[u8]) -> Key {
     match token {
         [b] => legacy(*b).map_or(Key::Other, Key::Press),
         [0x1b, b'[', b'M', ..] => Key::Input,
@@ -393,7 +429,7 @@ fn decode_csi(params: &[u8], last: u8) -> Key {
 
 /// Forwards input to the shell, holding back a possible trigger's first key
 /// until the next key shows whether the sequence completes.
-struct Interceptor {
+pub(crate) struct Interceptor {
     triggers: Vec<(Action, Vec<Chord>)>,
     /// Triggers whose first key was just pressed.
     pending: Vec<usize>,
@@ -410,7 +446,7 @@ struct Interceptor {
 }
 
 impl Interceptor {
-    fn new(triggers: Vec<(Action, Vec<Chord>)>) -> Self {
+    pub(crate) fn new(triggers: Vec<(Action, Vec<Chord>)>) -> Self {
         Self {
             triggers,
             pending: Vec::new(),
@@ -423,7 +459,7 @@ impl Interceptor {
     }
 
     /// Bytes to forward, or the action of a trigger that completed.
-    fn feed(&mut self, input: &[u8]) -> Result<Vec<u8>, Action> {
+    pub(crate) fn feed(&mut self, input: &[u8]) -> Result<Vec<u8>, Action> {
         let mut data = std::mem::take(&mut self.carry);
         data.extend_from_slice(input);
         let mut out = std::mem::take(&mut self.out);
@@ -449,6 +485,12 @@ impl Interceptor {
             }
             let token = &rest[..token_len(rest)];
             rest = &rest[token.len()..];
+            // A mouse report cut off by the read: wait for its rest rather
+            // than reading its pieces as keys.
+            if rest.is_empty() && partial_mouse(token) {
+                self.carry = token.to_vec();
+                break;
+            }
             if token == PASTE_START {
                 self.flush(&mut out);
                 out.extend_from_slice(token);
@@ -628,27 +670,17 @@ fn key_chord(key: &KeyEvent) -> Option<Chord> {
     Some(Chord::new(code, mods))
 }
 
-fn size() -> PtySize {
-    let (cols, rows) = ratatui::crossterm::terminal::size().unwrap_or((80, 24));
-    PtySize {
-        rows,
-        cols,
-        pixel_width: 0,
-        pixel_height: 0,
-    }
-}
-
 /// Opens the picker as the `herdr-floax.instances` action would, closing
 /// this popup. It runs in its own OS session: Herdr may end this popup's
 /// session as it closes.
-fn open_picker() {
+pub(crate) fn open_picker() {
     // Pressing the binding again before the picker appears would start a
     // second open racing this one. Allow another only once this one failed.
     static OPENING: AtomicBool = AtomicBool::new(false);
     if OPENING.swap(true, Ordering::SeqCst) {
         return;
     }
-    match spawn_picker() {
+    match spawn_detached(&["--instances-open"]) {
         Ok(mut child) => {
             std::thread::spawn(move || {
                 if !child.wait().is_ok_and(|status| status.success()) {
@@ -663,11 +695,13 @@ fn open_picker() {
     }
 }
 
-fn spawn_picker() -> io::Result<std::process::Child> {
+/// Runs this binary with `args` in its own OS session, so it survives
+/// Herdr closing this popup.
+pub(crate) fn spawn_detached(args: &[&str]) -> io::Result<std::process::Child> {
     use std::os::unix::process::CommandExt;
     let mut command = std::process::Command::new(std::env::current_exe()?);
     command
-        .arg("--instances-open")
+        .args(args)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
@@ -681,107 +715,6 @@ fn spawn_picker() -> io::Result<std::process::Child> {
         });
     }
     command.spawn()
-}
-
-pub fn run() -> io::Result<()> {
-    // Popup processes get no HERDR_WORKSPACE_ID. The opener passes it with
-    // --env; a popup opened another way falls back to the invocation context.
-    // Set before any thread starts, so the shell inherits both values.
-    let context: Value = std::env::var("HERDR_PLUGIN_CONTEXT_JSON")
-        .ok()
-        .and_then(|text| serde_json::from_str(&text).ok())
-        .unwrap_or_default();
-    for (var, field) in [
-        ("HERDR_WORKSPACE_ID", "workspace_id"),
-        ("HERDR_FLOAX_CWD", "focused_pane_cwd"),
-    ] {
-        if std::env::var_os(var).is_none_or(|v| v.is_empty()) {
-            if let Some(value) = context[field].as_str() {
-                std::env::set_var(var, value);
-            }
-        }
-    }
-    let workspace = std::env::var("HERDR_WORKSPACE_ID").map_err(io_err)?;
-    // Held until exit: tells toggle and the picker which workspace's popup
-    // is open, and that the open popup is Floax's.
-    let _claim = instances::claim_popup(&workspace, false)?;
-    // Without a readable config, the backend's detach key still hides.
-    let mut interceptor = Interceptor::new(
-        keybindings::herdr_config()
-            .map(|c| triggers(&c))
-            .unwrap_or_default(),
-    );
-
-    let pair = native_pty_system().openpty(size()).map_err(io_err)?;
-    let mut child = pair
-        .slave
-        .spawn_command(crate::shell_command())
-        .map_err(io_err)?;
-    drop(pair.slave);
-
-    let mut reader = pair.master.try_clone_reader().map_err(io_err)?;
-    std::thread::spawn(move || {
-        let mut out = io::stdout();
-        let mut buf = [0u8; 8192];
-        while let Ok(n @ 1..) = reader.read(&mut buf) {
-            if out.write_all(&buf[..n]).and_then(|()| out.flush()).is_err() {
-                break;
-            }
-        }
-        std::process::exit(0);
-    });
-    std::thread::spawn(move || {
-        let _ = child.wait();
-        // The reader exits at EOF once its output is shown. Another process
-        // can keep the PTY open past the shell, so stop waiting after a
-        // moment rather than leaving the popup up.
-        std::thread::sleep(Duration::from_millis(200));
-        std::process::exit(0);
-    });
-    let master = Arc::new(Mutex::new(pair.master));
-    let resizer = Arc::clone(&master);
-    let mut signals = signal_hook::iterator::Signals::new([signal_hook::consts::SIGWINCH])?;
-    std::thread::spawn(move || {
-        for _ in signals.forever() {
-            let _ = resizer.lock().unwrap().resize(size());
-        }
-    });
-
-    ratatui::crossterm::terminal::enable_raw_mode()?;
-    // Taken last: dropping this writer sends EOF, which would reach the
-    // detached shell and end it. From here on, every exit skips its drop.
-    let mut writer = master.lock().unwrap().take_writer().map_err(io_err)?;
-    let mut stdin = io::stdin();
-    let mut buf = [0u8; 2048];
-    'read: loop {
-        let n = match stdin.read(&mut buf) {
-            Ok(0) | Err(_) => break,
-            Ok(n) => n,
-        };
-        let mut input = &buf[..n];
-        let out = loop {
-            match interceptor.feed(input) {
-                Ok(out) => break out,
-                Err(Action::Hide) => break 'read,
-                // Opening the picker closes this popup to free Herdr's popup
-                // slot. Until then, or when the open fails first, the shell
-                // stays up and gets the rest of the input.
-                Err(Action::Picker) => {
-                    open_picker();
-                    input = &[];
-                }
-            }
-        };
-        if writer
-            .write_all(&out)
-            .and_then(|()| writer.flush())
-            .is_err()
-        {
-            break;
-        }
-    }
-    let _ = ratatui::crossterm::terminal::disable_raw_mode();
-    std::process::exit(0);
 }
 
 #[cfg(test)]
@@ -897,9 +830,11 @@ mod tests {
         let cfg = format!(
             "[keys]\nprefix = ['ctrl+b', 'ctrl+a']\n{}\
              [[keys.command]]\nkey = 'prefix+i'\ncommand = 'herdr-floax.instances'\n\
-             [[keys.command]]\nkey = 'prefix+w'\ncommand = 'other-plugin.action'\n",
+             [[keys.command]]\nkey = 'prefix+w'\ncommand = 'other-plugin.action'\n\
+             [[keys.command]]\nkey = 'prefix+ctrl+f'\ncommand = 'herdr-floax.fullscreen'\n",
             toggle("prefix+f")
         );
+        assert_eq!(interceptor(&cfg).feed(b"\x02\x06"), Err(Action::Fullscreen));
         for input in [&b"\x02i"[..], b"\x01i", b"\x1b[98;5u\x1b[105u"] {
             assert_eq!(
                 interceptor(&cfg).feed(input),
@@ -1002,6 +937,11 @@ mod tests {
             let mut i = interceptor(&toggle("ctrl+g"));
             assert_eq!(i.feed(report), Ok(report.to_vec()), "{what}");
         }
+        // A mouse report cut off by a read neither cancels nor completes it.
+        let mut i = interceptor(&toggle("prefix+f"));
+        assert_eq!(i.feed(b"\x02\x1b[<32;10;"), Ok(Vec::new()));
+        assert_eq!(i.feed(b"5Mf"), Err(Action::Hide));
+        assert_eq!(i.feed(b""), Ok(b"\x1b[<32;10;5M".to_vec()));
         // Unterminated, ESC ] is Alt+].
         assert!(hides("prefix+alt+]", b"\x02\x1b]"));
     }

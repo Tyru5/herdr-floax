@@ -13,7 +13,9 @@
 mode = auto
 
 # Floating box size as a percentage (clamped 20..100). Defaults: 80x80 in
-# popup mode; 98x96 in split mode, whose backdrop is dead space.
+# popup mode; 98x96 in split mode, whose backdrop is dead space. A size set
+# with the window's resize button is saved in the plugin state dir
+# (view.json) and replaces these until that file is deleted.
 # width_pct = 80
 # height_pct = 80
 

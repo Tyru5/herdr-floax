@@ -3,13 +3,14 @@
 # A floating scratch shell for the current workspace, modeled on tmux-floax
 # (https://github.com/omerxx/tmux-floax). A single keybinding toggles it:
 # open -> dismiss, one session per workspace, persisting across toggles via a
-# per-workspace detach session.
+# per-workspace detach session. Its top-left button resizes it and its
+# top-right button (or the fullscreen binding) toggles fullscreen.
 #
 # Two display modes (floax.conf `mode`):
 # - popup (Herdr 0.7.4+, the `auto` default there): Herdr's native popup
 #   floats over the live workspace. A popup receives every key, including
-#   Herdr's prefix, so the popup host handles the toggle and instances
-#   bindings itself.
+#   Herdr's prefix, so the popup host handles the toggle, instances, and
+#   fullscreen bindings itself.
 # - split (older Herdr): the pane runs a small Rust TUI that draws a centered,
 #   sized box hosting the shell PTY. Its backdrop is a solid fill, NOT the
 #   user's live panes; see README.md "Limitations".
@@ -61,6 +62,14 @@ command = ["./target/release/herdr-floax", "--popup"]
 id = "instances"
 title = "Floax instances"
 command = ["./target/release/herdr-floax", "--instances"]
+
+# Toggles fullscreen for this workspace's open view, or opens it fullscreen.
+# Inside a popup, the host reads this binding and handles it itself.
+[[actions]]
+id = "fullscreen"
+title = "Toggle floating pane fullscreen"
+description = "Fill the workspace with the floating shell, or restore its size."
+command = ["./target/release/herdr-floax", "--fullscreen"]
 
 [[actions]]
 id = "instances"

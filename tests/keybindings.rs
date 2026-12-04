@@ -14,6 +14,7 @@ fn upgrade_preserves_custom_toggle_and_rejects_picker_collision() {
             .env("HERDR_CONFIG_DIR", dir)
             .env_remove("HERDR_FLOAX_KEY")
             .env_remove("HERDR_FLOAX_INSTANCES_KEY")
+            .env_remove("HERDR_FLOAX_FULLSCREEN_KEY")
             .output()
             .unwrap()
     };
@@ -56,7 +57,11 @@ fn upgrade_preserves_custom_toggle_and_rejects_picker_collision() {
     let manual = "[[keys.command]]\ncommand = 'herdr-floax.toggle'\nkey = 'prefix+x'\n\n[[keys.command]]\nkey = \"prefix+\\u006a\"\ncommand = 'herdr-floax.instances'\n";
     fs::write(&cfg, manual).unwrap();
     assert!(run(&[]).status.success());
-    assert_eq!(fs::read_to_string(&cfg).unwrap(), manual);
+    let upgraded = fs::read_to_string(&cfg).unwrap();
+    assert!(upgraded.starts_with(manual));
+    assert_eq!(upgraded.matches("herdr-floax.fullscreen").count(), 1);
+    assert!(run(&[]).status.success());
+    assert_eq!(fs::read_to_string(&cfg).unwrap(), upgraded);
     for unsupported in [
         "[keys]\ncommand = [{key = 'prefix+x', command = 'herdr-floax.toggle'}]\n",
         "[[keys.command]]\nkey = 'prefix+i'\ncommand = 'another-plugin.open'\n",
@@ -70,5 +75,10 @@ fn upgrade_preserves_custom_toggle_and_rejects_picker_collision() {
     assert!(!cfg.exists());
     assert!(run(&[]).status.success());
     let fresh: toml::Value = fs::read_to_string(&cfg).unwrap().parse().unwrap();
-    assert_eq!(fresh["keys"]["command"].as_array().unwrap().len(), 2);
+    let commands = fresh["keys"]["command"].as_array().unwrap();
+    assert_eq!(commands.len(), 3);
+    assert!(commands
+        .iter()
+        .any(|b| b["command"].as_str() == Some("herdr-floax.fullscreen")
+            && b["key"].as_str() == Some("prefix+ctrl+f")));
 }

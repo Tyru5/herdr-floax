@@ -35,6 +35,39 @@ sessions it creates; dismiss and reopen it once. If another workspace's view
 switches into a nested session, that session moves under the other workspace.
 Orphaned sessions, whose root session has ended, are not listed.
 
+## Resize and fullscreen
+
+The floating window has two buttons: **⤡** in its top-left corner resizes it,
+and **⛶** in its top-right corner fills the workspace with it (**❐** then
+restores it). The fullscreen binding, **`prefix+ctrl+f`** by default, does the
+same as ⛶, from inside the window or anywhere in its workspace; with no window
+open, it opens one fullscreen.
+
+- **Resizing:** click ⤡ to enter resize mode. Drag ⤡ to move the box's
+  top-left corner (the box stays centered), or use **←↑↓→** / **hjkl** to
+  move it 5% at a time. **Enter** or clicking ⤡ again applies the size;
+  **Esc** cancels. In split mode you can also drag ⤡ straight away, without
+  entering resize mode first; releasing applies the size.
+- **Saved:** the size and fullscreen state are saved in `view.json` in the
+  plugin state directory and used on every open, in either mode, until
+  changed. A saved size replaces `width_pct`/`height_pct` from `floax.conf`;
+  delete `view.json` to go back to them. `HERDR_FLOAX_*` env overrides still
+  win.
+- **Popup mode:** herdr cannot resize an open popup, so applying a size or
+  toggling fullscreen reopens the popup at the new size. Its shell keeps
+  running in its detached session, as when hiding it; with the tmux backend,
+  the reopened popup shows the session's root session. Without `dtach`,
+  `abduco`, or `tmux`, the shell restarts, as it does on every reopen. While
+  resizing, the popup fills the workspace and draws the box being resized
+  inside it.
+- **Mouse:** to make the buttons clickable, Floax captures the mouse in its
+  window. Clicks, drags, and the wheel still reach apps that ask for the mouse
+  (tmux with `mouse on`, vim, htop), translated to the shell's coordinates.
+  Elsewhere the wheel scrolls back through the window's own history, or
+  sends arrow keys to full-screen apps. Herdr's own drag-to-select does not
+  work inside a split-mode window; select and copy with the app or tmux
+  instead.
+
 ## Display modes
 
 Set `mode` in `floax.conf` (or `HERDR_FLOAX_MODE`):
@@ -50,9 +83,10 @@ Set `mode` in `floax.conf` (or `HERDR_FLOAX_MODE`):
 - **Hiding:** a herdr popup receives every key, including herdr's prefix, so
   herdr never sees your Floax bindings while the popup is open. Floax handles
   them instead: it reads `keys.prefix` (one key or a list) and your
-  `herdr-floax.toggle` and `herdr-floax.instances` bindings from
-  `~/.config/herdr/config.toml`. The toggle binding hides the popup; the
-  instances binding replaces it with the picker. Every other key, including
+  `herdr-floax.toggle`, `herdr-floax.instances`, and `herdr-floax.fullscreen`
+  bindings from `~/.config/herdr/config.toml`. The toggle binding hides the
+  popup; the instances binding replaces it with the picker; the fullscreen
+  binding toggles fullscreen. Every other key, including
   other prefix combinations, reaches the shell unchanged. This works whether the
   app inside uses legacy keys, the kitty keyboard protocol, or
   modifyOtherKeys. The backend's own detach key (`Ctrl-\` for dtach and
@@ -70,8 +104,8 @@ Set `mode` in `floax.conf` (or `HERDR_FLOAX_MODE`):
   prompt, a pasted binding still acts (hiding the popup, or opening the
   picker), as it would trigger herdr's own bindings outside the popup.
 - **Remote:** with `herdr --remote` and local keybindings (the default),
-  Floax reads the server's `config.toml`, so it matches the server's toggle
-  and instances bindings, not your local ones.
+  Floax reads the server's `config.toml`, so it matches the server's toggle,
+  instances, and fullscreen bindings, not your local ones.
 - **One popup per server:** herdr allows one popup at a time. Switching
   workspaces hides it, and focusing its workspace again shows it. Toggling in
   another workspace closes the hidden Floax popup (its shell keeps running)
@@ -110,9 +144,17 @@ In split mode, pressing the key toggles one floating pane per workspace:
 Under the hood the pane runs a small Rust TUI (`ratatui` + `portable-pty` +
 `vt100`) that draws the floating box and embeds a real shell PTY inside it —
 the same way herdr-file-viewer draws its help overlay, except the box hosts a
-live terminal instead of static text. Everything you can do in a normal pane
-works in the box: vim, REPLs, paste, colors, resize. Input is raw byte
-passthrough, so no key handling is lost in translation.
+live terminal instead of static text. Popup mode uses the same TUI, with a
+toolbar row for the buttons in place of the box, since herdr draws the
+popup's border. Most of what you do in a normal pane works in the box: vim,
+REPLs, paste, colors, mouse, resize. Keys are raw byte passthrough, so no key
+handling is lost in translation. Terminal queries the emulator cannot answer
+(device attributes, colors, pixel sizes, the kitty keyboard protocol,
+modifyOtherKeys, cursor shape, clipboard writes) pass through to herdr, as do
+bells, window titles, and desktop notifications (OSC 9/777), and
+cursor position reports are answered from the emulator. Hyperlinks (OSC 8) and
+inline images (kitty graphics, sixel) are not shown in the box, in either
+mode.
 
 The host pane itself is a herdr **split** that the toggle action immediately
 zooms, so the box appears centered over the whole workspace. herdr's
@@ -193,6 +235,10 @@ key_hint = prefix+f   # split mode: shown in the bottom border (display only)
 # backdrop = #102030  # split mode: optional; defaults to the terminal background
 ```
 
+The size and fullscreen state set with the window's buttons are saved
+separately and replace `width_pct`/`height_pct` (see
+[Resize and fullscreen](#resize-and-fullscreen)).
+
 Env overrides per invocation: `HERDR_FLOAX_MODE`, `HERDR_FLOAX_WIDTH_PCT`,
 `HERDR_FLOAX_HEIGHT_PCT`, `HERDR_FLOAX_KEY_HINT`, `HERDR_FLOAX_BACKDROP`.
 Popup mode reads your toggle key from herdr's config, so `key_hint` does not
@@ -225,14 +271,18 @@ For session persistence, install `dtach`, `abduco`, or tmux 3.2 or newer.
 
 ## Keybinding
 
-The defaults are **`prefix+f`** for toggle and **`prefix+i`** for the picker.
-Change them any of these ways:
+The defaults are **`prefix+f`** for toggle, **`prefix+i`** for the picker, and
+**`prefix+ctrl+f`** for fullscreen. If you installed Floax before it had
+fullscreen, re-run the installer to add that binding; it keeps your existing
+ones. Change them any of these ways:
 
 ```sh
 scripts/install-keybinding.sh prefix+g          # pass a key
 HERDR_FLOAX_KEY=prefix+g scripts/install-keybinding.sh
 scripts/install-keybinding.sh prefix+g prefix+G # toggle, then picker
 HERDR_FLOAX_INSTANCES_KEY=prefix+G scripts/install-keybinding.sh
+scripts/install-keybinding.sh prefix+f prefix+i prefix+ctrl+z # then fullscreen
+HERDR_FLOAX_FULLSCREEN_KEY=prefix+ctrl+z scripts/install-keybinding.sh
 ```
 
 …or add/edit the block by hand in `~/.config/herdr/config.toml`:
@@ -249,6 +299,12 @@ key = "prefix+i"
 type = "plugin_action"
 command = "herdr-floax.instances"
 description = "List and navigate Floax sessions"
+
+[[keys.command]]
+key = "prefix+ctrl+f"
+type = "plugin_action"
+command = "herdr-floax.fullscreen"
+description = "Toggle floating pane fullscreen"
 ```
 
 The installer uses the built plugin binary to parse TOML and preserves existing
@@ -264,8 +320,8 @@ Reload herdr's config (or restart herdr) after changing it.
 
 | File | Purpose |
 |---|---|
-| `herdr-plugin.toml` | Manifest: popup, split, and picker panes, toggle and instances actions, build. |
-| `src/` | Popup host, split-mode TUI, embedded shell PTY, session inventory, toggle, and picker navigation. |
+| `herdr-plugin.toml` | Manifest: popup, split, and picker panes, toggle, instances, and fullscreen actions, build. |
+| `src/` | View host for both modes (embedded shell PTY, resize and fullscreen buttons), session inventory, toggle, and picker navigation. |
 | `scripts/floating-shell.sh` | The embedded program: a login shell (detach-wrapped when possible). |
-| `scripts/install-keybinding.sh` | Idempotently installs both overridable keybinds, including upgrades. |
+| `scripts/install-keybinding.sh` | Idempotently installs the three overridable keybinds, including upgrades. |
 | `floax.conf.example` | Size/hint configuration template. |

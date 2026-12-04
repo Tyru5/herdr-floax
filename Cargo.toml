@@ -8,10 +8,10 @@ license = "MIT"
 
 [dependencies]
 # TUI drawing; also re-exports crossterm so backend + terminal setup share one version.
-ratatui = "0.29"
+ratatui = "0.30"
 # The embedded terminal: portable-pty spawns the shell PTY, vt100 emulates it.
 portable-pty = "0.8"
-vt100 = "0.15"
+vt100 = "0.16"
 # SIGWINCH → re-layout + PTY resize (input is raw stdin passthrough, not events).
 signal-hook = "0.3"
 # Isolate the navigation helper from Herdr's picker-session teardown.

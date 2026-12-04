@@ -3,8 +3,8 @@
 //! Two display modes share one session model (see `config::Mode`):
 //!
 //! - Popup (Herdr 0.7.4+, the default when available): Herdr's native
-//!   session-modal popup floats over the live workspace. `popup.rs` hosts the
-//!   shell there and handles the toggle and instances keys itself, because a
+//!   session-modal popup floats over the live workspace. The host handles the
+//!   toggle, instances, and fullscreen keys itself (`popup.rs`), because a
 //!   popup receives every key, including Herdr's prefix.
 //! - Split (older Herdr, or `mode = split`): one persistent Herdr pane, opened
 //!   as a zoomed split by the toggle action, draws a centered, sized box
@@ -14,7 +14,9 @@
 //!   Herdr intercepts its prefix key before this pane, so the toggle keeps
 //!   working while the shell is focused.
 //!
-//! Input is raw stdin passthrough in both modes: bytes go to the embedded
+//! `view.rs` hosts the shell in both modes: a vt100 emulator draws it under
+//! Floax's chrome, with a resize button (top-left) and a fullscreen button
+//! (top-right). Keys are raw stdin passthrough: bytes go to the embedded
 //! shell verbatim (no lossy key-event translation), so vim, REPLs, paste, and
 //! modifier chords all behave.
 //!
@@ -25,30 +27,16 @@
 mod config;
 mod instances;
 mod keybindings;
+mod output;
 mod popup;
 mod ui;
+mod view;
 
-use std::io::{Read, Write};
-use std::sync::mpsc;
-use std::sync::{Arc, Mutex};
+use std::io::Write;
 
-use portable_pty::{native_pty_system, CommandBuilder, PtySize};
+use portable_pty::CommandBuilder;
 use ratatui::crossterm::execute;
-use ratatui::crossterm::terminal::{
-    disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
-};
-use ratatui::prelude::*;
-
-/// Events that wake the render loop. Input never appears here — it flows
-/// straight from stdin to the PTY on its own thread.
-enum Ev {
-    /// The embedded terminal produced output; redraw.
-    Output,
-    /// SIGWINCH: recompute the box and resize the PTY.
-    Winch,
-    /// The embedded program exited (or the PTY hit EOF); quit.
-    Exit,
-}
+use ratatui::crossterm::terminal::{disable_raw_mode, LeaveAlternateScreen};
 
 fn io_err(e: impl std::fmt::Display) -> std::io::Error {
     std::io::Error::other(e.to_string())
@@ -57,15 +45,6 @@ fn io_err(e: impl std::fmt::Display) -> std::io::Error {
 fn restore_terminal() {
     let _ = disable_raw_mode();
     let _ = execute!(std::io::stdout(), LeaveAlternateScreen);
-}
-
-fn pty_size(inner: Rect) -> PtySize {
-    PtySize {
-        rows: inner.height,
-        cols: inner.width,
-        pixel_width: 0,
-        pixel_height: 0,
-    }
 }
 
 /// The embedded program, scripts/floating-shell.sh, started in the
@@ -104,7 +83,16 @@ fn main() -> std::io::Result<()> {
         Some("--toggle") => {
             return instances::toggle().inspect_err(|e| instances::notify(&e.to_string()))
         }
-        Some("--popup") => return popup::run(),
+        Some("--popup") => return view::run(true),
+        Some("--fullscreen") => {
+            return instances::fullscreen().inspect_err(|e| instances::notify(&e.to_string()))
+        }
+        // Detached from the popup it replaces, so only a toast can report.
+        Some("--reopen") => {
+            let resizing = std::env::args().nth(2).as_deref() == Some("resize");
+            return instances::reopen_popup(resizing)
+                .inspect_err(|e| instances::notify(&e.to_string()));
+        }
         Some("--instances-open") => {
             return instances::open_picker().inspect_err(|e| instances::notify(&e.to_string()))
         }
@@ -138,130 +126,5 @@ fn main() -> std::io::Result<()> {
         Some(other) => return Err(io_err(format!("Unknown argument: {other}"))),
         None => {}
     }
-    instances::register_view()?;
-    let cfg = config::Config::load();
-
-    let (cols, rows) = ratatui::crossterm::terminal::size().unwrap_or((80, 24));
-    let inner = ui::box_inner(Rect::new(0, 0, cols, rows), &cfg);
-
-    // Spawn the embedded shell sized to the box interior.
-    let pty = native_pty_system();
-    let pair = pty.openpty(pty_size(inner)).map_err(io_err)?;
-
-    let mut child = pair.slave.spawn_command(shell_command()).map_err(io_err)?;
-    drop(pair.slave);
-
-    let parser = Arc::new(Mutex::new(vt100::Parser::new(inner.height, inner.width, 0)));
-    let (tx, rx) = mpsc::channel::<Ev>();
-
-    // PTY output → vt100 parser → redraw.
-    {
-        let parser = Arc::clone(&parser);
-        let tx = tx.clone();
-        let mut reader = pair.master.try_clone_reader().map_err(io_err)?;
-        std::thread::spawn(move || {
-            let mut buf = [0u8; 8192];
-            loop {
-                match reader.read(&mut buf) {
-                    Ok(0) | Err(_) => {
-                        let _ = tx.send(Ev::Exit);
-                        break;
-                    }
-                    Ok(n) => {
-                        parser.lock().unwrap().process(&buf[..n]);
-                        if tx.send(Ev::Output).is_err() {
-                            break;
-                        }
-                    }
-                }
-            }
-        });
-    }
-
-    // stdin → PTY, raw byte passthrough.
-    {
-        let mut writer = pair.master.take_writer().map_err(io_err)?;
-        std::thread::spawn(move || {
-            let mut stdin = std::io::stdin();
-            let mut buf = [0u8; 2048];
-            loop {
-                match stdin.read(&mut buf) {
-                    Ok(0) | Err(_) => break,
-                    Ok(n) => {
-                        if writer.write_all(&buf[..n]).is_err() {
-                            break;
-                        }
-                        let _ = writer.flush();
-                    }
-                }
-            }
-            // portable-pty's writer destructor sends newline + VEOF. On view
-            // dismissal that would reach the detached shell and exit it.
-            // Keep this descriptor until process exit instead of injecting EOF.
-            std::mem::forget(writer);
-        });
-    }
-
-    // Embedded program exit → quit.
-    {
-        let tx = tx.clone();
-        std::thread::spawn(move || {
-            let _ = child.wait();
-            let _ = tx.send(Ev::Exit);
-        });
-    }
-
-    // SIGWINCH → re-layout.
-    {
-        let tx = tx.clone();
-        let mut signals = signal_hook::iterator::Signals::new([signal_hook::consts::SIGWINCH])?;
-        std::thread::spawn(move || {
-            for _ in signals.forever() {
-                if tx.send(Ev::Winch).is_err() {
-                    break;
-                }
-            }
-        });
-    }
-
-    // Terminal up. Restore on panic too, so a bug never wedges the pane raw.
-    let default_hook = std::panic::take_hook();
-    std::panic::set_hook(Box::new(move |info| {
-        restore_terminal();
-        default_hook(info);
-    }));
-    enable_raw_mode()?;
-    execute!(std::io::stdout(), EnterAlternateScreen)?;
-    let mut terminal = Terminal::new(CrosstermBackend::new(std::io::stdout()))?;
-
-    let master = pair.master;
-    loop {
-        {
-            let parser = parser.lock().unwrap();
-            terminal.draw(|f| ui::draw(f, &cfg, parser.screen()))?;
-        }
-        let Ok(first) = rx.recv() else { break };
-        let mut exit = matches!(first, Ev::Exit);
-        let mut winch = matches!(first, Ev::Winch);
-        // Coalesce bursts: one redraw per batch of PTY output.
-        while let Ok(ev) = rx.try_recv() {
-            match ev {
-                Ev::Exit => exit = true,
-                Ev::Winch => winch = true,
-                Ev::Output => {}
-            }
-        }
-        if exit {
-            break;
-        }
-        if winch {
-            let (c, r) = ratatui::crossterm::terminal::size().unwrap_or((cols, rows));
-            let inner = ui::box_inner(Rect::new(0, 0, c, r), &cfg);
-            let _ = master.resize(pty_size(inner));
-            parser.lock().unwrap().set_size(inner.height, inner.width);
-        }
-    }
-
-    restore_terminal();
-    Ok(())
+    view::run(false)
 }

@@ -2,9 +2,14 @@
 //! in the split-mode bottom border.
 //!
 //! Precedence: built-in defaults < `floax.conf` in `$HERDR_PLUGIN_CONFIG_DIR`
-//! (KEY=VALUE lines) < `HERDR_FLOAX_*` environment variables. The env layer
-//! lets the toggle script (or the user) override per-invocation without
-//! touching the config file.
+//! (KEY=VALUE lines) < the size and fullscreen state saved by the view
+//! (`view.json` in `$HERDR_PLUGIN_STATE_DIR`) < `HERDR_FLOAX_*` environment
+//! variables. The env layer lets the toggle script (or the user) override
+//! per-invocation without touching the config file.
+
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
 
 /// How the floating shell is shown.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -30,6 +35,50 @@ pub struct Config {
     /// Optional backdrop fill override. `None` uses the terminal's default
     /// background color.
     pub backdrop: Option<(u8, u8, u8)>,
+    /// The view fills the whole workspace (split) or the whole terminal area
+    /// (popup). Saved by the view's fullscreen button and binding.
+    pub fullscreen: bool,
+}
+
+/// What the view's resize and fullscreen controls save, so the next open
+/// keeps them. Popup mode needs it to reopen at the new size.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub struct Saved {
+    #[serde(default)]
+    pub width_pct: Option<u16>,
+    #[serde(default)]
+    pub height_pct: Option<u16>,
+    #[serde(default)]
+    pub fullscreen: bool,
+}
+
+impl Saved {
+    /// `view.json` in the plugin state dir, when Herdr provides one.
+    pub fn path() -> Option<PathBuf> {
+        let dir = std::env::var_os("HERDR_PLUGIN_STATE_DIR")?;
+        Some(PathBuf::from(dir).join("view.json"))
+    }
+
+    /// The saved state; default when none was saved or it is unreadable.
+    pub fn load_from(path: Option<&Path>) -> Self {
+        path.and_then(|path| std::fs::read(path).ok())
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn load() -> Self {
+        Self::load_from(Self::path().as_deref())
+    }
+
+    /// Replaces the saved state at `path` atomically.
+    pub fn store(&self, path: &Path) -> std::io::Result<()> {
+        let dir = path.parent().unwrap_or(Path::new("."));
+        std::fs::create_dir_all(dir)?;
+        let mut file = tempfile::NamedTempFile::new_in(dir)?;
+        std::io::Write::write_all(&mut file, serde_json::to_string(self)?.as_bytes())?;
+        file.persist(path).map_err(|e| e.error)?;
+        Ok(())
+    }
 }
 
 impl Default for Config {
@@ -40,6 +89,7 @@ impl Default for Config {
             height_pct: None,
             key_hint: "prefix+f".into(),
             backdrop: None,
+            fullscreen: false,
         }
     }
 }
@@ -54,6 +104,15 @@ impl Config {
         (self.width_pct.unwrap_or(w), self.height_pct.unwrap_or(h))
     }
 
+    /// The size the view opens at: the whole area when fullscreen.
+    pub fn shown_size(&self, popup: bool) -> (u16, u16) {
+        if self.fullscreen {
+            (100, 100)
+        } else {
+            self.size(popup)
+        }
+    }
+
     /// Resolve config from the plugin config dir and the process environment.
     pub fn load() -> Self {
         let mut cfg = Self::default();
@@ -62,6 +121,7 @@ impl Config {
                 cfg.apply_conf(&text);
             }
         }
+        cfg.apply_saved(&Saved::load());
         cfg.apply_env(|k| std::env::var(k).ok());
         cfg
     }
@@ -77,6 +137,17 @@ impl Config {
                 self.set(k.trim(), v.trim());
             }
         }
+    }
+
+    /// Apply the view's saved size and fullscreen state.
+    pub fn apply_saved(&mut self, saved: &Saved) {
+        if let Some(w) = saved.width_pct {
+            self.width_pct = Some(clamp_pct(w));
+        }
+        if let Some(h) = saved.height_pct {
+            self.height_pct = Some(clamp_pct(h));
+        }
+        self.fullscreen = saved.fullscreen;
     }
 
     /// Apply `HERDR_FLOAX_*` overrides from an env lookup (injected for tests).
@@ -131,7 +202,7 @@ impl Config {
     }
 }
 
-fn clamp_pct(n: u16) -> u16 {
+pub fn clamp_pct(n: u16) -> u16 {
     n.clamp(20, 100)
 }
 
@@ -159,6 +230,21 @@ mod tests {
         assert_eq!((c.size(false), c.size(true)), ((98, 96), (80, 80)));
         c.apply_conf("height_pct = 50\n");
         assert_eq!((c.size(false), c.size(true)), ((98, 50), (80, 50)));
+    }
+
+    #[test]
+    fn saved_size_overrides_conf_but_not_env() {
+        let mut c = Config::default();
+        c.apply_conf("width_pct = 60\nheight_pct = 50\n");
+        c.apply_saved(&Saved {
+            width_pct: Some(70),
+            height_pct: None,
+            fullscreen: true,
+        });
+        assert_eq!(c.size(true), (70, 50));
+        assert_eq!(c.shown_size(true), (100, 100));
+        c.apply_env(|k| (k == "HERDR_FLOAX_WIDTH_PCT").then(|| "90".to_string()));
+        assert_eq!(c.size(true), (90, 50));
     }
 
     #[test]

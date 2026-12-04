@@ -39,6 +39,10 @@ pub fn install() -> io::Result<()> {
         .next()
         .or_else(|| std::env::var("HERDR_FLOAX_INSTANCES_KEY").ok())
         .unwrap_or_else(|| "prefix+i".into());
+    let fullscreen = args
+        .next()
+        .or_else(|| std::env::var("HERDR_FLOAX_FULLSCREEN_KEY").ok())
+        .unwrap_or_else(|| "prefix+ctrl+f".into());
     let dir = config_dir()?;
     let cfg = dir.join("config.toml");
     let original = read_config(&dir)?;
@@ -66,6 +70,12 @@ pub fn install() -> io::Result<()> {
             picker,
             "List and navigate Floax sessions",
             "instances-keybind",
+        ),
+        (
+            "herdr-floax.fullscreen",
+            fullscreen,
+            "Toggle floating pane fullscreen",
+            "fullscreen-keybind",
         ),
     ];
     let missing: Vec<_> = requested
