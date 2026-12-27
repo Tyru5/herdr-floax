@@ -18,6 +18,22 @@ back, then jump to another workspace's detached shell with `prefix+i`
 
 ![herdr-floax demo: toggle, persistence, and the instance picker](docs/media/demo.gif)
 
+## Try the demos
+
+These captioned recordings use Floax 0.7.0, herdr 0.9.5, and tmux on Linux.
+With herdr's default prefix, `prefix+f` means press **Ctrl+B**, release it,
+then press **f**.
+
+- [Sessions and presets (MP4, 34s)](docs/media/sessions.mp4): hide a running
+  command, open `btop` with `prefix+m`, and watch for the finish notification
+  at 0:19. Reopen the shell in the new directory, then end only `btop` in the
+  picker. [Use the demo configuration](#demo-configuration) to try it yourself.
+- [Resize and fullscreen (MP4, 21s)](docs/media/resize.mp4): shrink the popup
+  to 70% × 75%, reopen it at the saved size, then go fullscreen and reset it
+  with **r** in resize mode.
+
+## Instance picker
+
 **`prefix+i` opens the instance picker.** It shows the total number of running
 shell sessions in the connected Herdr server, including dismissed sessions,
 with each workspace's name and ID, open/detached state, backend, and launch
@@ -125,24 +141,11 @@ A preset is a floating window that runs a command instead of a shell:
 preset, next to its shell, so `lazygit` opens on the repository you are in and
 keeps running while hidden.
 
-Set up to four in `floax.conf`:
+The [demo configuration](#demo-configuration) binds `prefix+m` to `btop`.
+You can set up to four presets per workspace. Here the picker shows one shell
+and four presets, with `sleep` standing in for three long-running tools.
 
-```conf
-preset_1 = lazygit
-preset_2 = btop
-```
-
-Then bind their actions, `herdr-floax.preset-1` to `herdr-floax.preset-4`, in
-`~/.config/herdr/config.toml` (the installer does not add these) and reload
-herdr's config:
-
-```toml
-[[keys.command]]
-key = "prefix+g"
-type = "plugin_action"
-command = "herdr-floax.preset-1"
-description = "Toggle floating lazygit"
-```
+![Floax picker with one shell, btop, and three sleep commands in separate tmux sessions](docs/screenshots/four-presets.png)
 
 - **The command** runs in your login shell (`<shell> -l -c '<command>'`),
   starting in the focused pane's directory. The rest of the line is the
@@ -160,7 +163,7 @@ description = "Toggle floating lazygit"
 - **Split mode:** opening a window dismisses the workspace's other Floax
   windows, except one running a plain shell, which would end with it.
 - **Picker:** presets are listed after their workspace's shell, as
-  `preset 1: lazygit`; **Enter** and **x** work on them.
+  `preset 1: btop`; **Enter** and **x** work on them.
 - **Size:** all windows share the saved size and fullscreen state. The
   fullscreen binding acts on the window it is pressed in.
 - **Not for presets:** finish notifications and `follow_cwd` apply to the
@@ -175,6 +178,11 @@ Set `mode` in `floax.conf` (or `HERDR_FLOAX_MODE`):
   `width_pct`/`height_pct` (default 80%×80%) and drawn over your live panes.
 - **`split`**: the original zoomed split described under
   [How it works](#how-it-works), with a solid backdrop.
+
+On herdr 0.7.3, `auto` chose split mode. The matching process IDs below show
+that tmux kept the same shell running across dismissal and reopening.
+
+![Floax in a zoomed split on herdr 0.7.3, showing shell PID 17811 before and after reopening](docs/screenshots/split.png)
 
 ### Popup mode
 
@@ -350,6 +358,74 @@ Env overrides per invocation: `HERDR_FLOAX_MODE`, `HERDR_FLOAX_WIDTH_PCT`,
 `HERDR_FLOAX_PRESET_1` to `HERDR_FLOAX_PRESET_4`.
 Popup mode reads your toggle key from herdr's config, so `key_hint` does not
 affect it.
+
+### Demo configuration
+
+After [installing Floax and the default bindings](#install), make sure `btop`
+and one of `tmux`, `dtach`, or `abduco` are on your `PATH`. The recording uses
+only the first preset. Keep the others if you use those tools, or replace
+them with your own commands.
+
+In `~/.config/herdr/plugins/config/herdr-floax/floax.conf`, set:
+
+```conf
+mode = auto
+width_pct = 80
+height_pct = 80
+notify = on
+notify_after = 10
+follow_cwd = on
+
+preset_1 = btop
+preset_2 = lazygit
+preset_3 = claude
+preset_4 = amp
+```
+
+In `~/.config/herdr/config.toml`, enable in-app notifications and add a
+binding for each preset you kept. If `[ui.toast]` already exists, update its
+`delivery` setting instead of adding a second section. The installer doesn't
+bind presets, so choose different keys if these are already in use.
+
+```toml
+[ui.toast]
+delivery = "herdr"
+
+[[keys.command]]
+key = "prefix+m"
+type = "plugin_action"
+command = "herdr-floax.preset-1"
+description = "Toggle floating btop"
+
+[[keys.command]]
+key = "prefix+t"
+type = "plugin_action"
+command = "herdr-floax.preset-2"
+description = "Toggle floating lazygit"
+
+[[keys.command]]
+key = "prefix+u"
+type = "plugin_action"
+command = "herdr-floax.preset-3"
+description = "Toggle floating Claude Code"
+
+[[keys.command]]
+key = "prefix+y"
+type = "plugin_action"
+command = "herdr-floax.preset-4"
+description = "Toggle floating Amp"
+```
+
+Reload herdr's config with `herdr server reload-config`, then try the
+[sessions demo](docs/media/sessions.mp4):
+
+1. Press `prefix+f`, run `sleep 12`, then press `prefix+f` again to hide it.
+2. Change directories in your main pane. Press `prefix+m` to open `btop`
+   and again to hide it. Wait for the `sleep` notification.
+3. Press `prefix+f`. The idle shell follows your main pane's directory.
+4. Press `prefix+i`, select `preset 1: btop`, and press **x**. Confirm with
+   **y** to end that preset. Select the original shell and press **Enter**
+   to return to it.
 
 ## Install
 
