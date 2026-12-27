@@ -431,13 +431,15 @@ fn reopening_with_follow_moves_a_waiting_shell_to_the_new_directory() {
 }
 
 /// A `PATH` directory with `tmux` and the basics, but no other multiplexer.
+/// It is the whole `PATH` wherever the login shell's profile sets none, as
+/// on Linux, so it holds every command the test runs.
 fn tmux_only_path(dir: &Path) -> std::path::PathBuf {
     use std::os::unix::fs::symlink;
 
     let bin = dir.join("bin");
     if !bin.exists() {
         fs::create_dir_all(&bin).unwrap();
-        for tool in ["tmux", "bash", "sh", "env", "ps", "lsof"] {
+        for tool in ["tmux", "bash", "sh", "env", "ps", "lsof", "sleep"] {
             let found = std::env::split_paths(&std::env::var_os("PATH").unwrap())
                 .map(|path| path.join(tool))
                 .find(|path| path.exists());
