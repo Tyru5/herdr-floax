@@ -36,6 +36,9 @@ const SCROLLBACK: usize = 10_000;
 const WHEEL_LINES: usize = 3;
 /// Percent per arrow key in resize mode.
 const STEP: i32 = 5;
+/// `follow_cwd`: how long to wait for the session's first output before
+/// typing the `cd` anyway. Some shells print nothing on reattach.
+const FOLLOW_AFTER: std::time::Duration = std::time::Duration::from_millis(500);
 
 /// Events that wake the render loop.
 enum Ev {
@@ -52,6 +55,8 @@ enum Ev {
     Fullscreen,
     /// The helper replacing this popup failed; it is still the view.
     ReopenFailed,
+    /// `FOLLOW_AFTER` passed.
+    Follow,
     /// The embedded program exited (or the PTY hit EOF); quit.
     Exit,
 }
@@ -222,6 +227,8 @@ type Revert = (Config, Option<Before>, Saved);
 
 struct View {
     popup: bool,
+    /// The preset this view shows; empty for the workspace's shell.
+    preset: String,
     cfg: Config,
     area: Rect,
     resize: Option<Before>,
@@ -238,6 +245,8 @@ struct View {
     revert: Option<Revert>,
     /// Where the size and fullscreen state are saved (see `Saved`).
     saved: Option<PathBuf>,
+    /// The size without a saved one, which resetting goes back to.
+    defaults: (Option<u16>, Option<u16>),
     /// The key that left resize mode, whose kitty-protocol release the
     /// shell must not get without its press.
     pending_release: Option<u32>,
@@ -399,6 +408,25 @@ impl View {
         }
     }
 
+    /// Resize mode's `r`: forgets the saved size and fullscreen state, going
+    /// back to the size from `floax.conf` or the mode's default.
+    fn reset_size(&mut self) {
+        if self.busy() {
+            return;
+        }
+        let before = self.snapshot();
+        if self.resize.take().is_none() {
+            return;
+        }
+        (self.cfg.width_pct, self.cfg.height_pct) = self.defaults;
+        self.cfg.fullscreen = false;
+        self.store(&Saved::default());
+        if self.popup {
+            self.revert = Some(before);
+            self.reopen(false);
+        }
+    }
+
     fn resize_by(&mut self, dw: i32, dh: i32) {
         let (w, h) = self.cfg.size(self.popup);
         let step = |pct: u16, d: i32| clamp_pct((i32::from(pct) + d).clamp(0, 100) as u16);
@@ -429,6 +457,10 @@ impl View {
             _ if letter('l') => self.resize_by(-STEP, 0),
             _ if letter('k') => self.resize_by(0, STEP),
             _ if letter('j') => self.resize_by(0, -STEP),
+            _ if letter('r') => {
+                self.pending_release = Some('r' as u32);
+                self.reset_size();
+            }
             _ => {}
         }
     }
@@ -662,28 +694,31 @@ impl View {
     fn input(&mut self, bytes: &[u8], parser: &mut vt100::Parser) -> Option<Vec<u8>> {
         let mut input = bytes;
         loop {
-            let out = match self.interceptor.feed(input) {
-                Ok(out) => out,
-                Err(Action::Hide) => {
+            let action = match self.interceptor.feed(input) {
+                Ok(out) => return Some(self.route(&out, parser)),
+                Err(action) => action,
+            };
+            input = &[];
+            match (action, action.view()) {
+                // This view's own binding hides it.
+                (_, Some(view)) if view == self.preset => {
                     self.cancel_reopen();
                     return None;
                 }
-                // Opening the picker closes this popup to free Herdr's popup
-                // slot. Until then, or when the open fails first, the shell
-                // stays up and gets the rest of the input.
-                Err(Action::Picker) => {
+                // Another view's binding, or the picker's, opens that in
+                // this popup's place, closing it to free Herdr's popup slot.
+                // Until then, or when the open fails first, the shell stays
+                // up and gets the rest of the input.
+                (_, Some(view)) => {
+                    self.cancel_reopen();
+                    popup::switch_to(&view);
+                }
+                (Action::Picker, _) => {
                     self.cancel_reopen();
                     popup::open_picker();
-                    input = &[];
-                    continue;
                 }
-                Err(Action::Fullscreen) => {
-                    self.toggle_fullscreen();
-                    input = &[];
-                    continue;
-                }
-            };
-            return Some(self.route(&out, parser));
+                _ => self.toggle_fullscreen(),
+            }
         }
     }
 }
@@ -737,7 +772,11 @@ pub fn run(popup: bool) -> io::Result<()> {
     let _claim = if popup {
         popup_environment();
         let workspace = std::env::var("HERDR_WORKSPACE_ID").map_err(io_err)?;
-        Some(instances::claim_popup(&workspace, false)?)
+        Some(instances::claim_popup(
+            &workspace,
+            &instances::env_preset(),
+            false,
+        )?)
     } else {
         instances::register_view()?;
         None
@@ -748,11 +787,12 @@ pub fn run(popup: bool) -> io::Result<()> {
         use signal_hook::consts::{SIGUSR1, SIGWINCH};
         signal_hook::iterator::Signals::new([SIGWINCH, SIGUSR1])?
     };
-    if let Ok(workspace) = std::env::var("HERDR_WORKSPACE_ID") {
-        instances::claim_view(&workspace);
+    if let Ok(slot) = instances::env_slot() {
+        instances::claim_view(&slot);
     }
     let mut view = View {
         popup,
+        preset: instances::env_preset(),
         cfg: Config::load(),
         area: terminal_area(),
         resize: None,
@@ -774,8 +814,16 @@ pub fn run(popup: bool) -> io::Result<()> {
         events: None,
         revert: None,
         saved: Saved::path(),
+        defaults: {
+            let unsaved = Config::load_with(&Saved::default());
+            (unsaved.width_pct, unsaved.height_pct)
+        },
         pending_release: None,
     };
+    // Before the shell starts: this asks what the running session is doing.
+    let mut follow = (std::env::var("HERDR_FLOAX_FOLLOW").as_deref() == Ok("1"))
+        .then(instances::follow_input)
+        .flatten();
     if popup && std::env::var("HERDR_FLOAX_RESIZING").as_deref() == Ok("1") {
         view.enter_resize();
     }
@@ -857,6 +905,14 @@ pub fn run(popup: bool) -> io::Result<()> {
         });
     }
 
+    if follow.is_some() {
+        let tx = tx.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(FOLLOW_AFTER);
+            let _ = tx.send(Ev::Follow);
+        });
+    }
+
     // Embedded program exit → quit.
     {
         let tx = tx.clone();
@@ -901,11 +957,19 @@ pub fn run(popup: bool) -> io::Result<()> {
     let master = pair.master;
     let mut modes = None;
     let backdrop = view.cfg.backdrop;
+    // `key_hint` is the shell's toggle; a preset has its own binding.
     let hint = if popup {
         String::new()
-    } else {
+    } else if view.preset.is_empty() {
         format!("{} hides · shell persists", view.cfg.key_hint)
+    } else {
+        format!("preset {}'s key hides · it keeps running", view.preset)
     };
+    let name = view
+        .cfg
+        .preset(&view.preset)
+        .unwrap_or_default()
+        .to_string();
     'run: loop {
         {
             let parser = parser.lock().unwrap();
@@ -920,6 +984,7 @@ pub fn run(popup: bool) -> io::Result<()> {
                 fullscreen: view.cfg.fullscreen,
                 resizing: view.resize.map(|_| view.cfg.size(popup)),
                 hint: &hint,
+                name: &name,
                 backdrop,
             };
             terminal.draw(|f| ui::draw(f, &chrome, screen))?;
@@ -934,7 +999,12 @@ pub fn run(popup: bool) -> io::Result<()> {
                     view.cancel_reopen();
                     break 'run;
                 }
-                Ev::Output => {}
+                // The session is attached once it draws, or after a wait.
+                Ev::Output | Ev::Follow => {
+                    if let Some(keys) = follow.take() {
+                        let _ = writer.write_all(&keys).and_then(|()| writer.flush());
+                    }
+                }
                 Ev::Pass(bytes) => {
                     let out = terminal.backend_mut();
                     out.write_all(&bytes)?;
@@ -987,6 +1057,7 @@ mod tests {
     fn view(popup: bool, saved: Option<PathBuf>) -> View {
         View {
             popup,
+            preset: String::new(),
             cfg: Config {
                 width_pct: Some(80),
                 height_pct: Some(80),
@@ -1002,6 +1073,7 @@ mod tests {
             events: None,
             revert: None,
             saved,
+            defaults: (Some(70), None),
             pending_release: None,
         }
     }
@@ -1214,6 +1286,30 @@ mod tests {
         // The release of that Esc stays too; later releases reach the shell.
         assert_eq!(v.route(b"\x1b[27;1:3u", &mut parser), b"");
         assert_eq!(v.route(b"\x1b[106;1:3u", &mut parser), b"\x1b[106;1:3u");
+    }
+
+    #[test]
+    fn resize_mode_r_forgets_the_saved_size_and_fullscreen() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut v = view(false, Some(temp.path().join("view.json")));
+        v.cfg.fullscreen = true;
+        v.store(&Saved {
+            width_pct: Some(80),
+            height_pct: Some(80),
+            fullscreen: true,
+        });
+        let mut parser = vt100::Parser::new(38, 78, 0);
+        // Outside resize mode, `r` is the shell's.
+        assert_eq!(v.route(b"r", &mut parser), b"r");
+        v.enter_resize();
+        assert_eq!(v.route(b"r", &mut parser), b"");
+        assert!(v.resize.is_none() && !v.cfg.fullscreen);
+        // The configured width, and split mode's default height.
+        assert_eq!(v.cfg.size(false), (70, 96));
+        assert_eq!(v.load(), Saved::default());
+        // The release of that `r` stays too.
+        assert_eq!(v.route(b"\x1b[114;1:3u", &mut parser), b"");
+        assert_eq!(v.route(b"r", &mut parser), b"r");
     }
 
     #[test]

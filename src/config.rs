@@ -1,5 +1,6 @@
-//! Floax configuration: display mode, size percentages, and the key hint shown
-//! in the split-mode bottom border.
+//! Floax configuration: display mode, size percentages, the key hint shown
+//! in the split-mode bottom border, finish notifications, and whether a
+//! reopened shell follows the focused pane's directory.
 //!
 //! Precedence: built-in defaults < `floax.conf` in `$HERDR_PLUGIN_CONFIG_DIR`
 //! (KEY=VALUE lines) < the size and fullscreen state saved by the view
@@ -38,6 +39,31 @@ pub struct Config {
     /// The view fills the whole workspace (split) or the whole terminal area
     /// (popup). Saved by the view's fullscreen button and binding.
     pub fullscreen: bool,
+    /// Reopening a running shell with the toggle moves it to the focused
+    /// pane's directory, when it is waiting at its prompt.
+    pub follow_cwd: bool,
+    /// Show a Herdr toast when a command finishes in a shell nobody is
+    /// looking at.
+    pub notify: bool,
+    /// Only commands that ran at least this many seconds notify.
+    pub notify_after: u64,
+    /// `preset_1` to `preset_4`: the command each preset's window runs.
+    /// Empty when unset.
+    pub presets: [String; PRESETS],
+}
+
+/// How many presets there are: one `herdr-floax.preset-N` action each.
+pub const PRESETS: usize = 4;
+
+/// The preset a name such as `2` refers to, as an index into `presets`.
+fn preset_index(name: &str) -> Option<usize> {
+    let n: usize = name.parse().ok()?;
+    (name.len() == 1 && (1..=PRESETS).contains(&n)).then(|| n - 1)
+}
+
+/// Whether `name` names a preset (`1` to `4`).
+pub fn is_preset(name: &str) -> bool {
+    preset_index(name).is_some()
 }
 
 /// What the view's resize and fullscreen controls save, so the next open
@@ -90,6 +116,10 @@ impl Default for Config {
             key_hint: "prefix+f".into(),
             backdrop: None,
             fullscreen: false,
+            follow_cwd: false,
+            notify: true,
+            notify_after: 10,
+            presets: Default::default(),
         }
     }
 }
@@ -113,20 +143,34 @@ impl Config {
         }
     }
 
+    /// The command preset `name` runs, when it is set.
+    pub fn preset(&self, name: &str) -> Option<&str> {
+        let command = self.presets[preset_index(name)?].as_str();
+        (!command.is_empty()).then_some(command)
+    }
+
     /// Resolve config from the plugin config dir and the process environment.
     pub fn load() -> Self {
+        Self::load_with(&Saved::load())
+    }
+
+    /// As `load`, with `saved` in place of the saved view state. The default
+    /// `Saved` gives the size to go back to when the saved one is reset.
+    pub fn load_with(saved: &Saved) -> Self {
         let mut cfg = Self::default();
         if let Ok(dir) = std::env::var("HERDR_PLUGIN_CONFIG_DIR") {
             if let Ok(text) = std::fs::read_to_string(format!("{dir}/floax.conf")) {
                 cfg.apply_conf(&text);
             }
         }
-        cfg.apply_saved(&Saved::load());
+        cfg.apply_saved(saved);
         cfg.apply_env(|k| std::env::var(k).ok());
         cfg
     }
 
-    /// Apply `KEY=VALUE` lines (`#` comments and blank lines ignored).
+    /// Apply `KEY=VALUE` lines (`#` comments and blank lines ignored). A
+    /// value ends at a ` # ` comment, except a preset's: its command is the
+    /// rest of the line.
     pub fn apply_conf(&mut self, text: &str) {
         for line in text.lines() {
             let line = line.trim();
@@ -134,7 +178,13 @@ impl Config {
                 continue;
             }
             if let Some((k, v)) = line.split_once('=') {
-                self.set(k.trim(), v.trim());
+                let (k, v) = (k.trim(), v.trim());
+                let v = if k.starts_with("preset_") {
+                    v
+                } else {
+                    strip_comment(v)
+                };
+                self.set(k, v);
             }
         }
     }
@@ -167,6 +217,20 @@ impl Config {
         if let Some(v) = get("HERDR_FLOAX_BACKDROP") {
             self.set("backdrop", &v);
         }
+        if let Some(v) = get("HERDR_FLOAX_FOLLOW_CWD") {
+            self.set("follow_cwd", &v);
+        }
+        if let Some(v) = get("HERDR_FLOAX_NOTIFY") {
+            self.set("notify", &v);
+        }
+        if let Some(v) = get("HERDR_FLOAX_NOTIFY_AFTER") {
+            self.set("notify_after", &v);
+        }
+        for n in 1..=PRESETS {
+            if let Some(v) = get(&format!("HERDR_FLOAX_PRESET_{n}")) {
+                self.set(&format!("preset_{n}"), v.trim());
+            }
+        }
     }
 
     fn set(&mut self, key: &str, val: &str) {
@@ -197,8 +261,48 @@ impl Config {
                     self.backdrop = Some(rgb);
                 }
             }
-            _ => {}
+            "follow_cwd" => {
+                if let Some(on) = parse_switch(val) {
+                    self.follow_cwd = on;
+                }
+            }
+            "notify" => {
+                if let Some(on) = parse_switch(val) {
+                    self.notify = on;
+                }
+            }
+            "notify_after" => {
+                if let Ok(seconds) = val.parse::<u64>() {
+                    self.notify_after = seconds.max(1);
+                }
+            }
+            _ => {
+                if let Some(index) = key.strip_prefix("preset_").and_then(preset_index) {
+                    self.presets[index] = val.to_string();
+                }
+            }
         }
+    }
+}
+
+/// `value` without a trailing comment: a `#` after whitespace and followed
+/// by whitespace or the end of the line. `#102030` is a value, not a comment.
+fn strip_comment(value: &str) -> &str {
+    let bytes = value.as_bytes();
+    let comment = (1..bytes.len()).find(|&i| {
+        bytes[i] == b'#'
+            && bytes[i - 1].is_ascii_whitespace()
+            && bytes.get(i + 1).is_none_or(u8::is_ascii_whitespace)
+    });
+    comment.map_or(value, |i| value[..i].trim_end())
+}
+
+/// `on`/`off` and the usual synonyms; `None` for anything else.
+fn parse_switch(val: &str) -> Option<bool> {
+    match val.to_ascii_lowercase().as_str() {
+        "on" | "true" | "yes" | "1" => Some(true),
+        "off" | "false" | "no" | "0" => Some(false),
+        _ => None,
     }
 }
 
@@ -308,6 +412,47 @@ mod tests {
             c.apply_conf(&format!("backdrop={bad}\n"));
             assert_eq!(c.backdrop, None, "should ignore {bad:?}");
         }
+    }
+
+    #[test]
+    fn switches_and_notify_delay_parse_and_ignore_junk() {
+        let mut c = Config::default();
+        assert_eq!((c.follow_cwd, c.notify, c.notify_after), (false, true, 10));
+        c.apply_conf("follow_cwd = on\nnotify = no\nnotify_after = 0\n");
+        assert_eq!((c.follow_cwd, c.notify, c.notify_after), (true, false, 1));
+        c.apply_conf("follow_cwd = maybe\nnotify = \nnotify_after = soon\n");
+        assert_eq!((c.follow_cwd, c.notify, c.notify_after), (true, false, 1));
+        c.apply_env(|k| match k {
+            "HERDR_FLOAX_FOLLOW_CWD" => Some("false".into()),
+            "HERDR_FLOAX_NOTIFY" => Some("TRUE".into()),
+            "HERDR_FLOAX_NOTIFY_AFTER" => Some("45".into()),
+            _ => None,
+        });
+        assert_eq!((c.follow_cwd, c.notify, c.notify_after), (false, true, 45));
+    }
+
+    #[test]
+    fn presets_keep_their_whole_line_and_other_values_drop_comments() {
+        let mut c = Config::default();
+        c.apply_conf(
+            "mode = split   # the old way\nbackdrop = #102030 # navy\nkey_hint = prefix+g #\n\
+             preset_1 = lazygit\npreset_2 = FOO=1 git log --format='%h # %s'\n\
+             preset_5 = too many\npreset_x = nope\npreset_10 = nope\n",
+        );
+        assert_eq!(c.mode, Mode::Split);
+        assert_eq!(c.backdrop, Some((0x10, 0x20, 0x30)));
+        assert_eq!(c.key_hint, "prefix+g");
+        assert_eq!(c.preset("1"), Some("lazygit"));
+        assert_eq!(c.preset("2"), Some("FOO=1 git log --format='%h # %s'"));
+        for unset in ["3", "4", "5", "0", "x", "", "10", "01"] {
+            assert_eq!(c.preset(unset), None, "{unset:?}");
+        }
+        assert!(is_preset("4") && !is_preset("5") && !is_preset(""));
+        // Unset again, and set from the environment.
+        c.apply_conf("preset_1 =\n");
+        assert_eq!(c.preset("1"), None);
+        c.apply_env(|k| (k == "HERDR_FLOAX_PRESET_3").then(|| " btop ".to_string()));
+        assert_eq!(c.preset("3"), Some("btop"));
     }
 
     #[test]

@@ -165,6 +165,21 @@ pub(crate) enum Action {
     Picker,
     /// `herdr-floax.fullscreen`: toggle fullscreen.
     Fullscreen,
+    /// `herdr-floax.preset-N`: preset N's window.
+    Preset(u8),
+}
+
+impl Action {
+    /// The view the binding toggles: the shell's (empty) or a preset's.
+    /// `None` for bindings that are not a view's toggle. In a popup, the
+    /// binding of the view it shows hides it; another view's replaces it.
+    pub(crate) fn view(self) -> Option<String> {
+        match self {
+            Action::Hide => Some(String::new()),
+            Action::Preset(n) => Some(n.to_string()),
+            Action::Picker | Action::Fullscreen => None,
+        }
+    }
 }
 
 /// One string or a list of strings, as Herdr's config allows.
@@ -189,8 +204,8 @@ fn prefixes(config: &toml::Table) -> Vec<Chord> {
 }
 
 /// Key sequences the host acts on: each `herdr-floax.toggle`,
-/// `herdr-floax.instances`, and `herdr-floax.fullscreen` binding, expanded
-/// once per configured prefix key.
+/// `herdr-floax.instances`, `herdr-floax.fullscreen`, and
+/// `herdr-floax.preset-N` binding, expanded once per configured prefix key.
 pub(crate) fn triggers(config: &toml::Table) -> Vec<(Action, Vec<Chord>)> {
     let keys = config.get("keys");
     let prefixes = prefixes(config);
@@ -205,7 +220,13 @@ pub(crate) fn triggers(config: &toml::Table) -> Vec<(Action, Vec<Chord>)> {
             Some("herdr-floax.toggle") => Action::Hide,
             Some("herdr-floax.instances") => Action::Picker,
             Some("herdr-floax.fullscreen") => Action::Fullscreen,
-            _ => continue,
+            Some(command) => match command.strip_prefix("herdr-floax.preset-") {
+                Some(preset) if crate::config::is_preset(preset) => {
+                    Action::Preset(preset.parse().unwrap_or_default())
+                }
+                _ => continue,
+            },
+            None => continue,
         };
         for key in strings(binding.get("key")) {
             match key.trim().strip_prefix("prefix+") {
@@ -674,23 +695,42 @@ fn key_chord(key: &KeyEvent) -> Option<Chord> {
 /// this popup. It runs in its own OS session: Herdr may end this popup's
 /// session as it closes.
 pub(crate) fn open_picker() {
-    // Pressing the binding again before the picker appears would start a
+    replace_popup(&["--instances-open"], "picker", false);
+}
+
+/// Opens the view of the workspace's shell (`preset` empty) or of a preset,
+/// as its binding would outside the popup, closing this popup.
+pub(crate) fn switch_to(preset: &str) {
+    let args: &[&str] = if preset.is_empty() {
+        &["--toggle"]
+    } else {
+        &["--toggle", preset]
+    };
+    // The toggle can succeed without opening anything, when another one is
+    // already running; this popup then stays, so its bindings must too.
+    replace_popup(args, "window", true);
+}
+
+/// Runs this binary with `args`, which open a popup that replaces this one.
+/// `retry`: allow another run once this one ends, even when it succeeded.
+fn replace_popup(args: &[&str], what: &str, retry: bool) {
+    // Pressing the binding again before the popup appears would start a
     // second open racing this one. Allow another only once this one failed.
     static OPENING: AtomicBool = AtomicBool::new(false);
     if OPENING.swap(true, Ordering::SeqCst) {
         return;
     }
-    match spawn_detached(&["--instances-open"]) {
+    match spawn_detached(args) {
         Ok(mut child) => {
             std::thread::spawn(move || {
-                if !child.wait().is_ok_and(|status| status.success()) {
+                if !child.wait().is_ok_and(|status| status.success()) || retry {
                     OPENING.store(false, Ordering::SeqCst);
                 }
             });
         }
         Err(error) => {
             OPENING.store(false, Ordering::SeqCst);
-            instances::notify(&format!("Could not open the Floax picker: {error}"));
+            instances::notify(&format!("Could not open the Floax {what}: {error}"));
         }
     }
 }
@@ -777,6 +817,26 @@ mod tests {
             parse_chord("ctrl+pageup").is_none(),
             "not Herdr binding syntax"
         );
+    }
+
+    #[test]
+    fn preset_bindings_toggle_their_own_view() {
+        let cfg = format!(
+            "{}[[keys.command]]\nkey = 'prefix+g'\ncommand = 'herdr-floax.preset-2'\n\
+             [[keys.command]]\nkey = 'prefix+9'\ncommand = 'herdr-floax.preset-9'\n\
+             [[keys.command]]\nkey = 'prefix+x'\ncommand = 'herdr-floax.preset-'\n",
+            toggle("prefix+f")
+        );
+        let mut keys = interceptor(&cfg);
+        assert_eq!(keys.feed(b"\x02g"), Err(Action::Preset(2)));
+        assert_eq!(keys.feed(b"\x02f"), Err(Action::Hide));
+        // Not presets: the keys reach the shell.
+        assert_eq!(keys.feed(b"\x029"), Ok(b"\x029".to_vec()));
+        assert_eq!(keys.feed(b"\x02x"), Ok(b"\x02x".to_vec()));
+        assert_eq!(Action::Preset(2).view().as_deref(), Some("2"));
+        assert_eq!(Action::Hide.view().as_deref(), Some(""));
+        assert_eq!(Action::Picker.view(), None);
+        assert_eq!(Action::Fullscreen.view(), None);
     }
 
     #[test]

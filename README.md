@@ -4,7 +4,8 @@ A floating scratch shell for the current [herdr](https://herdr.dev) workspace �
 inspired by [`tmux-floax`](https://github.com/omerxx/tmux-floax).
 
 One keybinding toggles a floating shell: **open → dismiss**, one session per
-workspace. It is your real login shell, fully interactive, and its session
+workspace. It is your real login shell (herdr's `terminal.default_shell`, then
+`$SHELL`, then `/bin/sh`), fully interactive, and its session
 persists across toggles. On herdr 0.7.4 or newer it opens in herdr's native
 popup, floating over your live workspace; on older herdr it falls back to a
 zoomed split that draws its own box (see [Display modes](#display-modes)).
@@ -21,9 +22,15 @@ back, then jump to another workspace's detached shell with `prefix+i`
 shell sessions in the connected Herdr server, including dismissed sessions,
 with each workspace's name and ID, open/detached state, backend, and launch
 directory. Use **↑/↓** or **j/k** to select, **Enter** to jump or reattach,
-**r** to refresh, and **Esc** or **q** to close (in popup mode,
-`prefix+i` again also closes it). The directory is where the
+**x** to end a session, **r** to refresh, and **Esc** or **q** to close (in
+popup mode, `prefix+i` again also closes it). The directory is where the
 session started, not necessarily the shell's current directory.
+
+**x** asks first, and **y** confirms. It ends the selected session's shell
+and everything running in it, as closing its terminal would; an open view of
+it closes. On a nested tmux row it closes only that window. This is also how
+to end a session whose workspace was closed. A dtach or abduco session started
+by Floax 0.6 or older has to be exited from its own shell.
 
 With the tmux backend, extra windows (`C-b c`) and extra sessions (`C-b :new`)
 created inside a Floax shell appear as nested rows under their workspace's
@@ -46,13 +53,13 @@ open, it opens one fullscreen.
 - **Resizing:** click ⤡ to enter resize mode. Drag ⤡ to move the box's
   top-left corner (the box stays centered), or use **←↑↓→** / **hjkl** to
   move it 5% at a time. **Enter** or clicking ⤡ again applies the size;
-  **Esc** cancels. In split mode you can also drag ⤡ straight away, without
+  **Esc** cancels; **r** resets to the configured size. In split mode you can also drag ⤡ straight away, without
   entering resize mode first; releasing applies the size.
 - **Saved:** the size and fullscreen state are saved in `view.json` in the
   plugin state directory and used on every open, in either mode, until
   changed. A saved size replaces `width_pct`/`height_pct` from `floax.conf`;
-  delete `view.json` to go back to them. `HERDR_FLOAX_*` env overrides still
-  win.
+  press **r** in resize mode to go back to them, windowed. `HERDR_FLOAX_*`
+  env overrides still win.
 - **Popup mode:** herdr cannot resize an open popup, so applying a size or
   toggling fullscreen reopens the popup at the new size. Its shell keeps
   running in its detached session, as when hiding it; with the tmux backend,
@@ -67,6 +74,97 @@ open, it opens one fullscreen.
   sends arrow keys to full-screen apps. Herdr's own drag-to-select does not
   work inside a split-mode window; select and copy with the app or tmux
   instead.
+
+## Finish notifications
+
+Hide the window while a build runs, and Floax tells you when it is done: a
+herdr toast such as `cargo finished in api's floating shell after 2m 10s`.
+
+- **When:** a command that ran for at least `notify_after` seconds (default
+  10) returned to the prompt, and you were not looking at it: no view of that
+  shell was open in the focused workspace. Set `notify = off` in `floax.conf`
+  to turn it off. Both are read when a command finishes, so a change applies
+  to running sessions.
+- **How:** no shell integration. Once a second, the session checks whether
+  the shell or a command holds its terminal. `a && b` is one run, named after
+  its last command; a command that ends between two checks of a longer list
+  can go unnamed (`A command finished ...`).
+- **Limits:** only foreground commands count, not background jobs or loops
+  the shell runs itself. With the tmux backend, only the session's first
+  window is watched. Sessions started by Floax 0.6 or older do not notify;
+  exit their shell and reopen. Toasts show when herdr's `ui.toast.delivery`
+  is not `off`.
+
+## Following your directory
+
+By default a session stays in the directory it started in. With
+`follow_cwd = on`, opening the window with the toggle moves a running shell
+to the focused pane's directory, as tmux-floax's `@floax-change-path` does.
+
+Floax types ` cd '<directory>'` into the shell, so it only does that when it
+is safe: the shell is waiting at its prompt and is somewhere else. A running
+command, an editor, or a REPL is never typed into; the window then opens as
+you left it. The leading space keeps the line out of your history in shells
+set up to skip such lines.
+
+- It applies when the toggle opens a window, not when the picker, a resize,
+  or fullscreen does. In split mode, revealing a window you had focused away
+  from does not move it either.
+- With the tmux backend, the window the view shows is the one that follows.
+- dtach and abduco sessions need `ps` and, outside Linux, `lsof`, and must
+  have been started by Floax 0.7 or newer. A shell not on Floax's list (sh,
+  bash, zsh, fish, dash, ksh, mksh, tcsh, csh, ash, or your login shell) is
+  left alone under tmux.
+- A plain shell (no `dtach`, `abduco`, or `tmux`) starts fresh in the focused
+  pane's directory on every open, with or without this.
+
+## Presets
+
+A preset is a floating window that runs a command instead of a shell:
+`lazygit`, `btop`, an agent CLI. Each workspace gets its own session per
+preset, next to its shell, so `lazygit` opens on the repository you are in and
+keeps running while hidden.
+
+Set up to four in `floax.conf`:
+
+```conf
+preset_1 = lazygit
+preset_2 = btop
+```
+
+Then bind their actions, `herdr-floax.preset-1` to `herdr-floax.preset-4`, in
+`~/.config/herdr/config.toml` (the installer does not add these) and reload
+herdr's config:
+
+```toml
+[[keys.command]]
+key = "prefix+g"
+type = "plugin_action"
+command = "herdr-floax.preset-1"
+description = "Toggle floating lazygit"
+```
+
+- **The command** runs in your login shell (`<shell> -l -c '<command>'`),
+  starting in the focused pane's directory. The rest of the line is the
+  command, `#` included. When it exits, its session ends and its window
+  closes. A changed command applies to the preset's next session; end a
+  running one with **x** in the picker.
+- **Toggling:** a preset's key works like the shell's: open → dismiss, with
+  the session kept by `dtach`, `abduco`, or `tmux`. Without one, the command
+  starts again on every open.
+- **Popup mode:** herdr has one popup, so opening one window closes another
+  (its session keeps running). Inside a popup, the key of the window it shows
+  hides it, and the key of another, the shell's toggle included, switches to
+  that one. Floax reads the preset bindings from herdr's config as it does the
+  others.
+- **Split mode:** opening a window dismisses the workspace's other Floax
+  windows, except one running a plain shell, which would end with it.
+- **Picker:** presets are listed after their workspace's shell, as
+  `preset 1: lazygit`; **Enter** and **x** work on them.
+- **Size:** all windows share the saved size and fullscreen state. The
+  fullscreen binding acts on the window it is pressed in.
+- **Not for presets:** finish notifications and `follow_cwd` apply to the
+  shell only.
 
 ## Display modes
 
@@ -186,7 +284,7 @@ IDs rather than titles, so renaming a Floax pane does not break discovery.
 Sessions are namespaced by Herdr socket identity and workspace ID. Other
 Herdr servers and sessions left behind by a restarted server are not included.
 A still-running shell whose workspace was closed is listed as `workspace
-closed`, but cannot be navigated to. Without a multiplexer, plain shells count
+closed`, but cannot be navigated to; **x** ends it. Without a multiplexer, plain shells count
 only while running and cannot survive dismissal.
 
 **Upgrading from 0.2.0's original session naming:** exit existing Floax shells
@@ -233,14 +331,23 @@ mode = auto       # auto, popup, or split (see Display modes)
 # height_pct = 80 # box height, % (20..100); default 80 popup, 96 split
 key_hint = prefix+f   # split mode: shown in the bottom border (display only)
 # backdrop = #102030  # split mode: optional; defaults to the terminal background
+notify = on           # toast when a command finishes in a shell you left
+notify_after = 10     # ... if it ran at least this many seconds
+follow_cwd = off      # on: the toggle moves a waiting shell to your directory
+# preset_1 = lazygit  # a window that runs this instead of a shell (see Presets)
 ```
+
+A value ends at a ` # ` comment, except a preset's, whose command is the rest
+of the line.
 
 The size and fullscreen state set with the window's buttons are saved
 separately and replace `width_pct`/`height_pct` (see
 [Resize and fullscreen](#resize-and-fullscreen)).
 
 Env overrides per invocation: `HERDR_FLOAX_MODE`, `HERDR_FLOAX_WIDTH_PCT`,
-`HERDR_FLOAX_HEIGHT_PCT`, `HERDR_FLOAX_KEY_HINT`, `HERDR_FLOAX_BACKDROP`.
+`HERDR_FLOAX_HEIGHT_PCT`, `HERDR_FLOAX_KEY_HINT`, `HERDR_FLOAX_BACKDROP`,
+`HERDR_FLOAX_NOTIFY`, `HERDR_FLOAX_NOTIFY_AFTER`, `HERDR_FLOAX_FOLLOW_CWD`,
+`HERDR_FLOAX_PRESET_1` to `HERDR_FLOAX_PRESET_4`.
 Popup mode reads your toggle key from herdr's config, so `key_hint` does not
 affect it.
 
@@ -320,8 +427,8 @@ Reload herdr's config (or restart herdr) after changing it.
 
 | File | Purpose |
 |---|---|
-| `herdr-plugin.toml` | Manifest: popup, split, and picker panes, toggle, instances, and fullscreen actions, build. |
-| `src/` | View host for both modes (embedded shell PTY, resize and fullscreen buttons), session inventory, toggle, and picker navigation. |
+| `herdr-plugin.toml` | Manifest: popup, split, and picker panes, toggle, instances, fullscreen, and preset actions, build. |
+| `src/` | View host for both modes (embedded shell PTY, resize and fullscreen buttons), session inventory, toggle, picker navigation, and finish notifications. |
 | `scripts/floating-shell.sh` | The embedded program: a login shell (detach-wrapped when possible). |
 | `scripts/install-keybinding.sh` | Idempotently installs the three overridable keybinds, including upgrades. |
-| `floax.conf.example` | Size/hint configuration template. |
+| `floax.conf.example` | Configuration template. |

@@ -5,7 +5,9 @@
 #
 # Values are read when the floating shell opens. Env vars HERDR_FLOAX_MODE /
 # HERDR_FLOAX_WIDTH_PCT / HERDR_FLOAX_HEIGHT_PCT / HERDR_FLOAX_KEY_HINT /
-# HERDR_FLOAX_BACKDROP override these per-invocation.
+# HERDR_FLOAX_BACKDROP / HERDR_FLOAX_NOTIFY / HERDR_FLOAX_NOTIFY_AFTER /
+# HERDR_FLOAX_FOLLOW_CWD / HERDR_FLOAX_PRESET_1..4 override these
+# per-invocation. A value ends at a " # " comment, except a preset's.
 
 # auto: herdr's native popup on herdr 0.7.4+, else split.
 # popup: native popup over the live workspace. split: zoomed split pane that
@@ -15,7 +17,7 @@ mode = auto
 # Floating box size as a percentage (clamped 20..100). Defaults: 80x80 in
 # popup mode; 98x96 in split mode, whose backdrop is dead space. A size set
 # with the window's resize button is saved in the plugin state dir
-# (view.json) and replaces these until that file is deleted.
+# (view.json) and replaces these until reset with r in resize mode.
 # width_pct = 80
 # height_pct = 80
 
@@ -27,3 +29,21 @@ key_hint = prefix+f
 # Split mode: optional backdrop fill color around the box, as #rrggbb. By
 # default the current terminal background is used.
 # backdrop = #102030
+
+# Show a herdr toast when a command finishes in a floating shell you are not
+# looking at, if it ran at least notify_after seconds. Read when a command
+# finishes, so changes apply to running sessions.
+notify = on
+notify_after = 10
+
+# on: opening the window with the toggle moves a running shell to the focused
+# pane's directory, by typing a cd into it. Only a shell waiting at its
+# prompt is moved; a running command or editor is never typed into.
+follow_cwd = off
+
+# Presets: up to four floating windows that run a command instead of a shell,
+# each with its own session per workspace. The rest of the line is the
+# command, run in your login shell. Bind herdr-floax.preset-1 .. preset-4 in
+# ~/.config/herdr/config.toml to toggle them (see README "Presets").
+# preset_1 = lazygit
+# preset_2 = btop

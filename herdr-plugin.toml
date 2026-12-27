@@ -77,3 +77,32 @@ title = "Choose floating shell"
 description = "List running Floax sessions across this Herdr server and jump or reattach."
 command = ["./target/release/herdr-floax", "--instances-open"]
 
+# Presets: a floating window per workspace that runs `preset_N` from
+# floax.conf (lazygit, btop, an agent) instead of a shell, in its own
+# session. Herdr actions take no arguments, so there is one action per
+# preset. No keys are bound by default; bind `herdr-floax.preset-N` in
+# config.toml. Inside a popup, the host reads these bindings too.
+[[actions]]
+id = "preset-1"
+title = "Toggle floating preset 1"
+description = "Open or dismiss the floating window running preset_1 from floax.conf."
+command = ["./target/release/herdr-floax", "--toggle", "1"]
+
+[[actions]]
+id = "preset-2"
+title = "Toggle floating preset 2"
+description = "Open or dismiss the floating window running preset_2 from floax.conf."
+command = ["./target/release/herdr-floax", "--toggle", "2"]
+
+[[actions]]
+id = "preset-3"
+title = "Toggle floating preset 3"
+description = "Open or dismiss the floating window running preset_3 from floax.conf."
+command = ["./target/release/herdr-floax", "--toggle", "3"]
+
+[[actions]]
+id = "preset-4"
+title = "Toggle floating preset 4"
+description = "Open or dismiss the floating window running preset_4 from floax.conf."
+command = ["./target/release/herdr-floax", "--toggle", "4"]
+

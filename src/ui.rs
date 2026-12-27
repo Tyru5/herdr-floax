@@ -105,6 +105,8 @@ pub struct Chrome<'a> {
     pub resizing: Option<(u16, u16)>,
     /// Bottom-border text when not resizing; empty for none.
     pub hint: &'a str,
+    /// What a preset's view runs, for the box's title; empty for the shell.
+    pub name: &'a str,
     pub backdrop: Option<(u8, u8, u8)>,
 }
 
@@ -150,13 +152,18 @@ pub fn draw(f: &mut Frame, chrome: &Chrome, screen: &vt100::Screen) {
             area,
         );
         f.render_widget(Clear, layout.frame);
+        let name = if chrome.name.is_empty() {
+            "⌂ floax".to_string()
+        } else {
+            format!("⌂ floax · {}", chrome.name)
+        };
         let title = match chrome.resizing {
-            Some((w, h)) => format!(" ⌂ floax · {w}% × {h}% "),
-            None if scrolled => " ⌂ floax · scrolled back ".into(),
-            None => " ⌂ floax ".into(),
+            Some((w, h)) => format!(" {name} · {w}% × {h}% "),
+            None if scrolled => format!(" {name} · scrolled back "),
+            None => format!(" {name} "),
         };
         let hint = match chrome.resizing {
-            Some(_) => " drag ⤡ or ←↑↓→ · Enter or ⤡ applies · Esc cancels ".to_string(),
+            Some(_) => " drag ⤡ or ←↑↓→ · Enter or ⤡ applies · r resets · Esc cancels ".to_string(),
             None if chrome.hint.is_empty() => String::new(),
             None => format!(" {} ", chrome.hint),
         };

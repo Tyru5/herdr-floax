@@ -31,6 +31,7 @@ mod output;
 mod popup;
 mod ui;
 mod view;
+mod watch;
 
 use std::io::Write;
 
@@ -80,8 +81,10 @@ fn main() -> std::io::Result<()> {
     match std::env::args().nth(1).as_deref() {
         Some("--install-keybindings") => return keybindings::install(),
         // Actions have no visible output, so surface failures as a toast.
+        // With a preset's number, that preset's window instead of the shell's.
         Some("--toggle") => {
-            return instances::toggle().inspect_err(|e| instances::notify(&e.to_string()))
+            let preset = std::env::args().nth(2).unwrap_or_default();
+            return instances::toggle(&preset).inspect_err(|e| instances::notify(&e.to_string()));
         }
         Some("--popup") => return view::run(true),
         Some("--fullscreen") => {
@@ -109,6 +112,7 @@ fn main() -> std::io::Result<()> {
                 &arg(2),
                 &arg(3),
                 &arg(4),
+                &arg(5),
             ));
         }
         Some("--session-key") => {

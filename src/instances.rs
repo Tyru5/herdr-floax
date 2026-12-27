@@ -20,14 +20,23 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use crate::config::{Config, Mode};
-use crate::io_err;
+use crate::config::{is_preset, Config, Mode};
+use crate::{io_err, keybindings, watch};
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 struct Record {
     workspace_id: String,
     cwd: String,
     backend: String,
+    /// The login shell's process. 0 in records from before Floax 0.7.
+    #[serde(default)]
+    pid: i32,
+    /// The preset this session runs (`1` to `4`); empty for the shell.
+    #[serde(default)]
+    preset: String,
+    /// That preset's command, for the picker.
+    #[serde(default)]
+    command: String,
 }
 
 /// Published by the popup host, or the picker in a popup, while it runs
@@ -38,6 +47,9 @@ struct PopupRecord {
     /// The open popup is the picker rather than a shell view.
     #[serde(default)]
     picker: bool,
+    /// The preset the view shows; empty for the shell.
+    #[serde(default)]
+    preset: String,
 }
 
 #[derive(Clone, Debug)]
@@ -50,6 +62,9 @@ struct Instance {
     popup: bool,
     cwd: String,
     backend: String,
+    /// The preset it runs, with its command; both empty for the shell.
+    preset: String,
+    command: String,
     workspace_exists: bool,
     /// tmux session hosting this root's shell.
     session: String,
@@ -103,13 +118,43 @@ fn session_name(dir: &Path, workspace: &str) -> String {
     format!("floax-{}", key(&format!("{}:{workspace}", dir.display())))
 }
 
-pub fn session_key() -> io::Result<String> {
+/// What a session, its view, and its locks are kept under: a workspace's
+/// shell, or one of the workspace's presets.
+fn slot(workspace: &str, preset: &str) -> String {
+    if preset.is_empty() {
+        workspace.into()
+    } else {
+        format!("{workspace}#{preset}")
+    }
+}
+
+/// The preset this process belongs to: `HERDR_FLOAX_PRESET`, passed by the
+/// action that opened its view. Empty for the shell.
+pub fn env_preset() -> String {
+    std::env::var("HERDR_FLOAX_PRESET")
+        .ok()
+        .filter(|preset| is_preset(preset))
+        .unwrap_or_default()
+}
+
+/// The slot this process belongs to.
+pub fn env_slot() -> io::Result<String> {
     let workspace = std::env::var("HERDR_WORKSPACE_ID").map_err(io_err)?;
-    Ok(session_name(&state_dir()?, &workspace))
+    Ok(slot(&workspace, &env_preset()))
+}
+
+fn unset_preset(preset: &str) -> io::Error {
+    io_err(format!(
+        "Preset {preset} is not set. Add `preset_{preset} = <command>` to floax.conf."
+    ))
+}
+
+pub fn session_key() -> io::Result<String> {
+    Ok(session_name(&state_dir()?, &env_slot()?))
 }
 
 pub fn session_backend() -> io::Result<String> {
-    let workspace = std::env::var("HERDR_WORKSPACE_ID").map_err(io_err)?;
+    let workspace = env_slot()?;
     let dir = state_dir()?;
     let backend =
         match read_record::<Record>(&dir.join(format!("session-{}.json", key(&workspace))))? {
@@ -233,23 +278,102 @@ fn lock(path: &Path) -> io::Result<File> {
     Ok(file)
 }
 
+/// The shell a session runs: Herdr's `terminal.default_shell`, then
+/// `$SHELL`, then `/bin/sh`, the order Herdr uses for its own panes.
+fn resolve_shell(
+    config: Option<&toml::Table>,
+    shell: Option<String>,
+    home: Option<&str>,
+) -> String {
+    let configured = config
+        .and_then(|config| config.get("terminal")?.get("default_shell")?.as_str())
+        .map(str::trim)
+        .filter(|shell| !shell.is_empty())
+        .map(|shell| match (shell.strip_prefix("~/"), home) {
+            (Some(rest), Some(home)) => format!("{}/{rest}", home.trim_end_matches('/')),
+            _ => shell.to_string(),
+        });
+    configured
+        .or(shell.filter(|shell| !shell.is_empty()))
+        .unwrap_or_else(|| "/bin/sh".into())
+}
+
+fn login_shell() -> String {
+    resolve_shell(
+        keybindings::herdr_config().ok().as_ref(),
+        std::env::var("SHELL").ok(),
+        std::env::var("HOME").ok().as_deref(),
+    )
+}
+
 /// Runs *inside* dtach/abduco/tmux, so its lock survives view dismissal.
 pub fn session_shell(backend: &str) -> io::Result<()> {
     let workspace_id = std::env::var("HERDR_WORKSPACE_ID").map_err(io_err)?;
+    let preset = env_preset();
+    let command = match preset.as_str() {
+        "" => String::new(),
+        preset => Config::load()
+            .preset(preset)
+            .map(String::from)
+            .ok_or_else(|| unset_preset(preset))?,
+    };
+    let path = format!("session-{}.json", key(&slot(&workspace_id, &preset)));
+    let mut file = lock(&state_dir()?.join(path))?;
+    // A preset runs in the login shell too, so it finds what the shell would.
+    let mut shell = Command::new(login_shell());
+    shell.arg("-l");
+    if !command.is_empty() {
+        shell.args(["-c", &command]);
+    }
+    let mut shell = shell.spawn()?;
     let record = Record {
         workspace_id: workspace_id.clone(),
         cwd: std::env::current_dir()?.to_string_lossy().into_owned(),
         backend: backend.into(),
+        pid: shell.id() as i32,
+        preset,
+        command,
     };
-    let mut file = lock(&state_dir()?.join(format!("session-{}.json", key(&workspace_id))))?;
     file.set_len(0)?;
     file.write_all(serde_json::to_string(&record)?.as_bytes())?;
     file.flush()?;
-    let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".into());
-    let status = Command::new(shell).arg("-l").status()?;
+    // A preset's command has no prompt to return to.
+    if record.preset.is_empty() {
+        watch::spawn(record.pid, move |done| finished(&workspace_id, &done));
+    }
+    let status = shell.wait()?;
     // Release before process::exit; stale files never count as running.
     drop(file);
     std::process::exit(status.code().unwrap_or(1));
+}
+
+/// A command finished in `workspace_id`'s shell. Shows a toast unless
+/// someone is looking at the shell: its view is open in the focused
+/// workspace.
+fn finished(workspace_id: &str, done: &watch::Finished) {
+    // Read now, so a changed floax.conf applies to running sessions.
+    let cfg = Config::load();
+    if !cfg.notify || done.ran.as_secs() < cfg.notify_after {
+        return;
+    }
+    let Ok(dir) = state_dir() else { return };
+    let list = api(&["workspace", "list"]).ok();
+    let workspace = list
+        .as_ref()
+        .and_then(|list| list["workspaces"].as_array())
+        .and_then(|all| all.iter().find(|w| w["workspace_id"] == workspace_id));
+    let open = matches!(
+        read_record::<ViewRecord>(&view_path(&dir, workspace_id)),
+        Ok(Some((_, true)))
+    );
+    if open && workspace.is_some_and(|w| w["focused"] == true) {
+        return;
+    }
+    let label = workspace
+        .and_then(|w| w["label"].as_str())
+        .filter(|label| !label.is_empty())
+        .unwrap_or(workspace_id);
+    notify(&watch::message(done, label));
 }
 
 fn herdr_bin() -> String {
@@ -322,7 +446,7 @@ fn use_popup(cfg: &Config) -> bool {
 /// Held by the popup host, or the picker in a popup, for its lifetime. While
 /// locked, a Floax popup is open (possibly hidden in its workspace), so a
 /// busy popup slot is ours.
-pub fn claim_popup(workspace: &str, picker: bool) -> io::Result<File> {
+pub fn claim_popup(workspace: &str, preset: &str, picker: bool) -> io::Result<File> {
     let file = OpenOptions::new()
         .read(true)
         .write(true)
@@ -338,6 +462,7 @@ pub fn claim_popup(workspace: &str, picker: bool) -> io::Result<File> {
         serde_json::to_string(&PopupRecord {
             workspace_id: workspace.into(),
             picker,
+            preset: preset.into(),
         })?
         .as_bytes(),
     )?;
@@ -352,11 +477,11 @@ fn floax_popup(dir: &Path) -> io::Result<Option<PopupRecord>> {
     })
 }
 
-/// The workspace whose Floax shell popup is open, if any.
-fn popup_workspace(dir: &Path) -> io::Result<Option<String>> {
+/// The slot whose Floax view popup is open, if any.
+fn popup_slot(dir: &Path) -> io::Result<Option<String>> {
     Ok(floax_popup(dir)?
         .filter(|record| !record.picker)
-        .map(|record| record.workspace_id))
+        .map(|record| slot(&record.workspace_id, &record.preset)))
 }
 
 /// Closes the open popup. Herdr's CLI has no command for `popup.close`.
@@ -374,18 +499,35 @@ fn close_popup() -> io::Result<()> {
     }
 }
 
-/// Opens the Floax popup for `workspace`, which must be the focused
+/// What a new view shows, and how.
+#[derive(Clone, Copy, Default)]
+struct Open<'a> {
+    workspace: &'a str,
+    /// Empty for the workspace's shell.
+    preset: &'a str,
+    /// Where a new session starts. Empty when unknown.
+    cwd: &'a str,
+    /// A tmux session to show instead of the root session.
+    attach: Option<&'a str>,
+    /// A popup filling the terminal area, for resize mode.
+    resizing: bool,
+    /// A running shell changes to `cwd` (see `follow_input`).
+    follow: bool,
+}
+
+/// Opens the Floax popup for `open.workspace`, which must be the focused
 /// workspace: Herdr shows a popup only in the workspace active when it opened.
 /// A popup cannot change size once open, so while `resizing` it fills the
 /// terminal area and the host draws the box being resized inside it.
-fn show_popup(
-    cfg: &Config,
-    dir: &Path,
-    workspace: &str,
-    cwd: &str,
-    attach: Option<&str>,
-    resizing: bool,
-) -> io::Result<()> {
+fn show_popup(cfg: &Config, dir: &Path, open: &Open) -> io::Result<()> {
+    let Open {
+        workspace,
+        preset,
+        cwd,
+        attach,
+        resizing,
+        follow,
+    } = *open;
     let (w, h) = if resizing {
         (100, 100)
     } else {
@@ -398,6 +540,8 @@ fn show_popup(
     let cwd_env = (!cwd.is_empty()).then(|| format!("HERDR_FLOAX_CWD={cwd}"));
     let attach_env = attach.map(|session| format!("HERDR_FLOAX_ATTACH={session}"));
     let resizing_env = resizing.then(|| "HERDR_FLOAX_RESIZING=1".to_string());
+    let follow_env = follow.then(|| "HERDR_FLOAX_FOLLOW=1".to_string());
+    let preset_env = (!preset.is_empty()).then(|| format!("HERDR_FLOAX_PRESET={preset}"));
     let mut args = vec![
         "plugin",
         "pane",
@@ -415,7 +559,16 @@ fn show_popup(
         "--env",
         &workspace_env,
     ];
-    for env in [&cwd_env, &attach_env, &resizing_env].into_iter().flatten() {
+    for env in [
+        &cwd_env,
+        &attach_env,
+        &resizing_env,
+        &follow_env,
+        &preset_env,
+    ]
+    .into_iter()
+    .flatten()
+    {
         args.extend(["--env", env]);
     }
     open_popup(dir, &args)
@@ -430,10 +583,15 @@ pub fn reopen_popup(resizing: bool) -> io::Result<()> {
     show_popup(
         &Config::load(),
         &state_dir()?,
-        &workspace,
-        &cwd,
-        None,
-        resizing,
+        &Open {
+            workspace: &workspace,
+            preset: &env_preset(),
+            cwd: &cwd,
+            resizing,
+            // Only the toggle follows: the shell stays where the user
+            // left it.
+            ..Open::default()
+        },
     )
 }
 
@@ -444,15 +602,15 @@ struct ViewRecord {
     pid: i32,
 }
 
-fn view_path(dir: &Path, workspace: &str) -> PathBuf {
-    dir.join(format!("view-{}.json", key(workspace)))
+fn view_path(dir: &Path, slot: &str) -> PathBuf {
+    dir.join(format!("view-{}.json", key(slot)))
 }
 
-/// Records this process as `workspace`'s view for its lifetime. A popup
+/// Records this process as `slot`'s view for its lifetime. A popup
 /// reopened at a new size starts before the one it replaces exits, so this
 /// waits for that one's record in the background.
-pub fn claim_view(workspace: &str) {
-    let Ok(path) = state_dir().map(|dir| view_path(&dir, workspace)) else {
+pub fn claim_view(slot: &str) {
+    let Ok(path) = state_dir().map(|dir| view_path(&dir, slot)) else {
         return;
     };
     std::thread::spawn(move || {
@@ -482,17 +640,21 @@ pub fn fullscreen() -> io::Result<()> {
         Ok(workspace) => workspace,
         Err(_) => text(&api(&["pane", "current"])?["pane"], "workspace_id")?.into(),
     };
+    // Pressed in a preset's split view, it is that view's; else the shell's.
+    let preset = api(&["pane", "current"])
+        .ok()
+        .and_then(|current| pane_preset(&current["pane"], &dir))
+        .unwrap_or_default();
+    let slot = slot(&workspace, &preset);
     let split = || -> io::Result<Option<Value>> {
         let result = api(&["pane", "list", "--workspace", &workspace])?;
-        Ok(floating_panes(array(&result, "panes")?, &dir)
-            .into_iter()
-            .next())
+        Ok(floating_pane(array(&result, "panes")?, &dir, &preset))
     };
     // A split view publishes its record from a thread just after it opens,
     // so a press right after opening waits briefly for it.
     let mut waits = 0;
     loop {
-        if let Some((record, true)) = read_record::<ViewRecord>(&view_path(&dir, &workspace))? {
+        if let Some((record, true)) = read_record::<ViewRecord>(&view_path(&dir, &slot))? {
             // SAFETY: kill only sends a signal; the record's lock shows the
             // process is still the view that wrote it.
             if unsafe { libc::kill(record.pid, libc::SIGUSR1) } == 0 {
@@ -514,11 +676,16 @@ pub fn fullscreen() -> io::Result<()> {
         }
         std::thread::sleep(Duration::from_millis(100));
     }
-    toggle_with(true)
+    toggle_with(true, &preset)
 }
 
-pub fn toggle() -> io::Result<()> {
-    toggle_with(false)
+/// The `herdr-floax.toggle` action, or `herdr-floax.preset-N` when `preset`
+/// is `N`.
+pub fn toggle(preset: &str) -> io::Result<()> {
+    if !preset.is_empty() && !is_preset(preset) {
+        return Err(io_err(format!("There is no preset {preset}")));
+    }
+    toggle_with(false, preset)
 }
 
 /// Runs a `plugin pane open --placement popup` command. Herdr allows one
@@ -571,25 +738,33 @@ fn text<'a>(value: &'a Value, field: &str) -> io::Result<&'a str> {
         .ok_or_else(|| io_err(format!("Herdr response has no {field}")))
 }
 
-fn floating_panes(panes: &[Value], dir: &Path) -> Vec<Value> {
+/// The preset `pane` shows (empty for the shell), when it is a Floax split
+/// view: one whose recorded identity still matches.
+fn pane_preset(pane: &Value, dir: &Path) -> Option<String> {
+    let id = pane["pane_id"].as_str()?;
+    let bytes = fs::read(dir.join(format!("pane-{}.json", key(id)))).ok()?;
+    let saved: Value = serde_json::from_slice(&bytes).ok()?;
+    (saved["pane_id"] == pane["pane_id"] && saved["terminal_id"] == pane["terminal_id"])
+        .then(|| saved["preset"].as_str().unwrap_or_default().to_string())
+}
+
+/// Every Floax split view among `panes`, with the preset it shows.
+fn floating_panes(panes: &[Value], dir: &Path) -> Vec<(Value, String)> {
     panes
         .iter()
-        .filter(|pane| {
-            pane["pane_id"].as_str().is_some_and(|id| {
-                fs::read(dir.join(format!("pane-{}.json", key(id))))
-                    .ok()
-                    .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
-                    .is_some_and(|saved| {
-                        saved["pane_id"] == pane["pane_id"]
-                            && saved["terminal_id"] == pane["terminal_id"]
-                    })
-            })
-        })
-        .cloned()
+        .filter_map(|pane| Some((pane.clone(), pane_preset(pane, dir)?)))
         .collect()
 }
 
-fn remember_pane(pane: &Value, dir: &Path) -> io::Result<()> {
+/// `preset`'s split view among `panes`, which are one workspace's.
+fn floating_pane(panes: &[Value], dir: &Path, preset: &str) -> Option<Value> {
+    floating_panes(panes, dir)
+        .into_iter()
+        .find(|(_, shown)| shown == preset)
+        .map(|(pane, _)| pane)
+}
+
+fn remember_pane(pane: &Value, dir: &Path, preset: &str) -> io::Result<()> {
     let id = text(pane, "pane_id")?;
     // Store stable identity only. Labels, cwd, and focus can all change.
     let mut pending = tempfile::NamedTempFile::new_in(dir)?;
@@ -598,6 +773,7 @@ fn remember_pane(pane: &Value, dir: &Path) -> io::Result<()> {
         &json!({
             "pane_id": id,
             "terminal_id": text(pane, "terminal_id")?,
+            "preset": preset,
         }),
     )?;
     // Concurrent registration and inventory reads see either complete version.
@@ -610,7 +786,7 @@ fn remember_pane(pane: &Value, dir: &Path) -> io::Result<()> {
 pub fn register_view() -> io::Result<()> {
     let id = std::env::var("HERDR_PANE_ID").map_err(io_err)?;
     let result = api(&["pane", "get", &id])?;
-    remember_pane(&result["pane"], &state_dir()?)
+    remember_pane(&result["pane"], &state_dir()?, &env_preset())
 }
 
 /// A record and whether its writer still holds the lock.
@@ -640,7 +816,7 @@ fn inventory(
     windows: &[Window],
 ) -> io::Result<Vec<Instance>> {
     let views = floating_panes(panes, dir);
-    let popup = popup_workspace(dir)?;
+    let popup = popup_slot(dir)?;
     let mut instances = Vec::new();
     for entry in fs::read_dir(dir)? {
         let path = entry?.path();
@@ -653,7 +829,8 @@ fn inventory(
         let Some((record, locked)) = read_record::<Record>(&path)? else {
             continue;
         };
-        let session = session_name(dir, &record.workspace_id);
+        let slot = slot(&record.workspace_id, &record.preset);
+        let session = session_name(dir, &slot);
         let family = if record.backend == "tmux" {
             family(windows, &session)
         } else {
@@ -668,7 +845,10 @@ fn inventory(
             .find(|w| w["workspace_id"] == record.workspace_id);
         let pane = views
             .iter()
-            .find(|p| p["workspace_id"] == record.workspace_id);
+            .find(|(p, preset)| {
+                p["workspace_id"] == record.workspace_id && *preset == record.preset
+            })
+            .map(|(pane, _)| pane);
         instances.push(Instance {
             workspace_label: workspace
                 .and_then(|w| w["label"].as_str())
@@ -676,17 +856,24 @@ fn inventory(
                 .unwrap_or(&record.workspace_id)
                 .into(),
             pane_id: pane.and_then(|p| p["pane_id"].as_str()).map(String::from),
-            popup: popup.as_ref() == Some(&record.workspace_id),
+            popup: popup.as_ref() == Some(&slot),
             workspace_exists: workspace.is_some(),
             workspace_id: record.workspace_id,
             cwd: record.cwd,
             backend: record.backend,
+            preset: record.preset,
+            command: record.command,
             session,
             windows: if family.len() > 1 { family } else { Vec::new() },
         });
     }
+    // A workspace's shell, then its presets.
     instances.sort_by(|a, b| {
-        (&a.workspace_label, &a.workspace_id).cmp(&(&b.workspace_label, &b.workspace_id))
+        (&a.workspace_label, &a.workspace_id, &a.preset).cmp(&(
+            &b.workspace_label,
+            &b.workspace_id,
+            &b.preset,
+        ))
     });
     Ok(instances)
 }
@@ -736,10 +923,15 @@ fn focus_pane(id: &str) -> io::Result<()> {
     Ok(())
 }
 
-/// `attach` names a tmux session to show instead of the root session.
-fn open_floating(target: &str, cwd: &str, dir: &Path, attach: Option<&str>) -> io::Result<String> {
-    let cwd_env = format!("HERDR_FLOAX_CWD={cwd}");
-    let attach_env = attach.map(|session| format!("HERDR_FLOAX_ATTACH={session}"));
+/// Opens `open`'s split view beside pane `target`, in the pane's workspace.
+fn open_floating(target: &str, dir: &Path, open: &Open) -> io::Result<String> {
+    let cwd_env = format!("HERDR_FLOAX_CWD={}", open.cwd);
+    let attach_env = open
+        .attach
+        .map(|session| format!("HERDR_FLOAX_ATTACH={session}"));
+    let follow_env = open.follow.then(|| "HERDR_FLOAX_FOLLOW=1".to_string());
+    let preset_env =
+        (!open.preset.is_empty()).then(|| format!("HERDR_FLOAX_PRESET={}", open.preset));
     let mut args = vec![
         "plugin",
         "pane",
@@ -758,19 +950,137 @@ fn open_floating(target: &str, cwd: &str, dir: &Path, attach: Option<&str>) -> i
         &cwd_env,
         "--focus",
     ];
-    if let Some(env) = &attach_env {
+    for env in [&attach_env, &follow_env, &preset_env]
+        .into_iter()
+        .flatten()
+    {
         args.extend(["--env", env]);
     }
     let result = api(&args)?;
     let pane = &result["plugin_pane"]["pane"];
-    remember_pane(pane, dir)?;
+    remember_pane(pane, dir, open.preset)?;
     Ok(text(pane, "pane_id")?.into())
+}
+
+/// Whether `slot`'s session outlives its view: it runs in dtach, abduco, or
+/// tmux rather than as a plain shell.
+fn detachable(dir: &Path, slot: &str) -> io::Result<bool> {
+    Ok(
+        read_record::<Record>(&dir.join(format!("session-{}.json", key(slot))))?
+            .is_some_and(|(record, _)| record.backend != "plain"),
+    )
+}
+
+/// Shells whose prompt can take a `cd`, besides the configured login shell.
+const SHELLS: [&str; 10] = [
+    "sh", "bash", "zsh", "fish", "dash", "ksh", "mksh", "tcsh", "csh", "ash",
+];
+
+/// Whether `command`, a process name such as `-zsh`, is a shell.
+fn is_shell(command: &str, login_shell: &str) -> bool {
+    let name = |text: &str| -> String {
+        let base = text.trim().rsplit('/').next().unwrap_or_default();
+        base.trim_start_matches('-').to_string()
+    };
+    let command = name(command);
+    !command.is_empty() && (SHELLS.contains(&command.as_str()) || command == name(login_shell))
+}
+
+/// Whether process `pid` holds its terminal: a shell at its prompt, rather
+/// than one waiting for a command to finish.
+fn at_prompt(pid: i32) -> bool {
+    let out = Command::new("ps")
+        .args(["-o", "tpgid=,pgid=", "-p", &pid.to_string()])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output();
+    let Ok(out) = out else { return false };
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut ids = text.split_whitespace().map(str::parse::<i32>);
+    matches!((ids.next(), ids.next()), (Some(Ok(terminal)), Some(Ok(group))) if terminal > 0 && terminal == group)
+}
+
+/// Process `pid`'s working directory: from `/proc` on Linux, else `lsof`.
+fn process_cwd(pid: i32) -> Option<PathBuf> {
+    if let Ok(cwd) = fs::read_link(format!("/proc/{pid}/cwd")) {
+        return Some(cwd);
+    }
+    let out = Command::new("lsof")
+        .args(["-a", "-d", "cwd", "-Fn", "-p", &pid.to_string()])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .find_map(|line| line.strip_prefix('n'))
+        .map(PathBuf::from)
+}
+
+/// The keys that move a shell in `current` to `target`; `None` when it is
+/// already there or the path cannot be typed safely. The leading space
+/// keeps the line out of the history of shells set up to skip such lines.
+fn follow_keys(current: &Path, target: &Path) -> Option<Vec<u8>> {
+    let text = target.to_str()?;
+    if !target.is_absolute() || text.chars().any(char::is_control) {
+        return None;
+    }
+    let resolved = |path: &Path| fs::canonicalize(path).unwrap_or_else(|_| path.to_owned());
+    if resolved(current) == resolved(target) {
+        return None;
+    }
+    Some(format!(" cd '{}'\r", text.replace('\'', "'\\''")).into_bytes())
+}
+
+/// `follow_cwd`: the keys a view types into its workspace's running shell so
+/// it changes to the directory the toggle was pressed in. `None` unless the
+/// shell is waiting at its prompt somewhere else: a running command, an
+/// editor, or a REPL must never be typed into. A new session starts in that
+/// directory anyway.
+pub fn follow_input() -> Option<Vec<u8>> {
+    let target = std::env::var("HERDR_FLOAX_CWD").ok()?;
+    // A preset's command is not a shell to type into.
+    if !Path::new(&target).is_dir() || !env_preset().is_empty() {
+        return None;
+    }
+    let workspace = std::env::var("HERDR_WORKSPACE_ID").ok()?;
+    let dir = state_dir().ok()?;
+    let path = dir.join(format!("session-{}.json", key(&workspace)));
+    let (record, locked) = read_record::<Record>(&path).ok()??;
+    let current = match record.backend.as_str() {
+        // The window the view will show: tmux knows what runs there.
+        "tmux" => {
+            let session = std::env::var("HERDR_FLOAX_ATTACH")
+                .ok()
+                .filter(|session| !session.is_empty())
+                .unwrap_or_else(|| format!("={}", session_name(&dir, &workspace)));
+            let out = tmux(&[
+                "display-message",
+                "-p",
+                "-t",
+                &format!("{session}:"),
+                "#{pane_current_command}\t#{pane_current_path}",
+            ])?;
+            let (command, cwd) = out.trim_end_matches('\n').split_once('\t')?;
+            if !is_shell(command, &login_shell()) {
+                return None;
+            }
+            PathBuf::from(cwd)
+        }
+        "dtach" | "abduco" if locked && record.pid > 0 && at_prompt(record.pid) => {
+            process_cwd(record.pid)?
+        }
+        // A plain shell does not outlive its view; older records have no
+        // process to check.
+        _ => return None,
+    };
+    follow_keys(&current, Path::new(&target))
 }
 
 /// `open_fullscreen`: the fullscreen action with no view to signal. It
 /// only opens a view, fullscreen; a view it could not signal, such as one
 /// started before Floax had fullscreen, is left alone.
-fn toggle_with(open_fullscreen: bool) -> io::Result<()> {
+fn toggle_with(open_fullscreen: bool, preset: &str) -> io::Result<()> {
     let old_view =
         || io_err("This Floax window cannot go fullscreen. Hide and reopen it, then try again.");
     let dir = state_dir()?;
@@ -779,13 +1089,14 @@ fn toggle_with(open_fullscreen: bool) -> io::Result<()> {
         .unwrap_or(text(&current["pane"], "workspace_id")?.into());
     // Serialize rapid toggles so two actions cannot both decide to create.
     // A second press while the first is still working does nothing.
-    let _guard = match lock(&dir.join(format!("toggle-{}", key(&workspace)))) {
+    let this = slot(&workspace, preset);
+    let _guard = match lock(&dir.join(format!("toggle-{}", key(&this)))) {
         Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(()),
         guard => guard?,
     };
     // An open popup is dismissed in either mode. While it shows, its host
     // handles the toggle key, so normally only the CLI reaches this.
-    if popup_workspace(&dir)?.as_deref() == Some(workspace.as_str()) {
+    if popup_slot(&dir)?.as_deref() == Some(this.as_str()) {
         return if open_fullscreen {
             Err(old_view())
         } else {
@@ -794,9 +1105,13 @@ fn toggle_with(open_fullscreen: bool) -> io::Result<()> {
     }
     let result = api(&["pane", "list", "--workspace", &workspace])?;
     let panes = array(&result, "panes")?;
-    let split = floating_panes(panes, &dir).into_iter().next();
+    let split = floating_pane(panes, &dir, preset);
+    // A view that is open can still be dismissed.
+    if split.is_none() && !preset.is_empty() && Config::load().preset(preset).is_none() {
+        return Err(unset_preset(preset));
+    }
     if !open_fullscreen {
-        return show_or_hide(&dir, &workspace, &current, panes, split.as_ref());
+        return show_or_hide(&dir, &workspace, preset, &current, panes, split.as_ref());
     }
     if split.is_some() {
         return Err(old_view());
@@ -811,7 +1126,7 @@ fn toggle_with(open_fullscreen: bool) -> io::Result<()> {
         ..before.clone()
     };
     full.store(&path)?;
-    let result = show_or_hide(&dir, &workspace, &current, panes, None);
+    let result = show_or_hide(&dir, &workspace, preset, &current, panes, None);
     // Unless another view saved a change meanwhile.
     if result.is_err() && crate::config::Saved::load_from(Some(&path)) == full {
         let _ = before.store(&path);
@@ -819,21 +1134,31 @@ fn toggle_with(open_fullscreen: bool) -> io::Result<()> {
     result
 }
 
-/// Opens, focuses, or dismisses `workspace`'s view: `split` is its split
-/// view, if any. Run under the toggle lock.
+/// Opens, focuses, or dismisses the view of `workspace`'s shell, or of its
+/// `preset`: `split` is that view when it is a split. Run under the toggle
+/// lock.
 fn show_or_hide(
     dir: &Path,
     workspace: &str,
+    preset: &str,
     current: &Value,
     panes: &[Value],
     split: Option<&Value>,
 ) -> io::Result<()> {
+    let this = slot(workspace, preset);
     // A plain shell lives only as long as its view, so a split view hosting
     // one keeps working as a split; a popup could not take over its session.
     let plain = split.is_some()
-        && read_record::<Record>(&dir.join(format!("session-{}.json", key(workspace))))?
+        && read_record::<Record>(&dir.join(format!("session-{}.json", key(&this))))?
             .is_some_and(|(record, locked)| locked && record.backend == "plain");
     let cfg = Config::load();
+    let open = Open {
+        workspace,
+        preset,
+        // Only a shell has a prompt to type a `cd` at.
+        follow: cfg.follow_cwd && preset.is_empty(),
+        ..Open::default()
+    };
     if !plain && use_popup(&cfg) {
         // A split view left by split mode or Floax 0.4 becomes a popup. When
         // invoked from it, closing it is the dismissal.
@@ -848,7 +1173,7 @@ fn show_or_hide(
             .find(|p| p["focused"] == true)
             .and_then(|p| p["cwd"].as_str())
             .unwrap_or("");
-        show_popup(&cfg, dir, workspace, cwd, None, false)?;
+        show_popup(&cfg, dir, &Open { cwd, ..open })?;
         // Close the split view only once the popup has replaced it, so a
         // failed open leaves it in place. Its session survives the close.
         if let Some(pane) = split {
@@ -864,17 +1189,28 @@ fn show_or_hide(
             focus_pane(id)?;
         }
     } else {
-        let target = panes
-            .iter()
+        // The workspace's other Floax views, such as a preset's while this
+        // opens the shell: never the pane to split.
+        let others = floating_panes(panes, dir);
+        let mut free = panes.iter().filter(|p| {
+            !others
+                .iter()
+                .any(|(other, _)| other["pane_id"] == p["pane_id"])
+        });
+        let target = free
+            .clone()
             .find(|p| p["focused"] == true)
-            .or_else(|| panes.first())
+            .or_else(|| free.next())
             .ok_or_else(|| io_err("Workspace has no target pane"))?;
-        let id = open_floating(
-            text(target, "pane_id")?,
-            target["cwd"].as_str().unwrap_or(""),
-            dir,
-            None,
-        )?;
+        // This view takes their place, as one popup replaces another. A
+        // plain shell would end with its view, so that one stays.
+        for (pane, shown) in &others {
+            if detachable(dir, &slot(workspace, shown))? {
+                api(&["plugin", "pane", "close", text(pane, "pane_id")?])?;
+            }
+        }
+        let cwd = target["cwd"].as_str().unwrap_or("");
+        let id = open_floating(text(target, "pane_id")?, dir, &Open { cwd, ..open })?;
         focus_pane(&id)?;
     }
     Ok(())
@@ -957,7 +1293,7 @@ fn navigate(instance: &Instance, window: Option<&Window>, picker_in_popup: bool)
     // Refresh before acting: the selected session or its view may have exited.
     let fresh = load_inventory()?
         .into_iter()
-        .find(|i| i.workspace_id == instance.workspace_id)
+        .find(|i| i.workspace_id == instance.workspace_id && i.preset == instance.preset)
         .ok_or_else(|| io_err("Session has exited. Press r to refresh."))?;
     if !fresh.workspace_exists {
         return Err(io_err(
@@ -989,14 +1325,22 @@ fn navigate(instance: &Instance, window: Option<&Window>, picker_in_popup: bool)
         // Lock before leaving the picker's workspace, so a failure here
         // still shows in the picker.
         let dir = state_dir()?;
-        let _guard = lock(&dir.join(format!("toggle-{}", key(&fresh.workspace_id))))?;
+        let this = slot(&fresh.workspace_id, &fresh.preset);
+        let _guard = lock(&dir.join(format!("toggle-{}", key(&this))))?;
         // A toggle could have opened or closed a view while we were refreshing.
         let result = api(&["pane", "list", "--workspace", &fresh.workspace_id])?;
         let panes = array(&result, "panes")?;
-        let popup = popup_workspace(&dir)?.as_deref() == Some(fresh.workspace_id.as_str());
+        let popup = popup_slot(&dir)?.as_deref() == Some(this.as_str());
         let cfg = Config::load();
-        if let Some(pane) = floating_panes(panes, &dir).first() {
-            text(pane, "pane_id")?.into()
+        let open = Open {
+            workspace: &fresh.workspace_id,
+            preset: &fresh.preset,
+            cwd: &fresh.cwd,
+            attach,
+            ..Open::default()
+        };
+        if let Some(pane) = floating_pane(panes, &dir, &fresh.preset) {
+            text(&pane, "pane_id")?.into()
         } else if picker_in_popup {
             // The picker holds Herdr's one popup slot. Closing it to open the
             // session's popup ends this process, so a helper does both.
@@ -1005,21 +1349,25 @@ fn navigate(instance: &Instance, window: Option<&Window>, picker_in_popup: bool)
                 &fresh.workspace_id,
                 &fresh.cwd,
                 attach.unwrap_or_default(),
+                &fresh.preset,
             ]);
         } else if popup || use_popup(&cfg) {
             // A popup shows only in the workspace active when it opened. An
             // open Floax popup reappears when its workspace is focused again.
             api(&["workspace", "focus", &fresh.workspace_id])?;
             if !popup {
-                show_popup(&cfg, &dir, &fresh.workspace_id, &fresh.cwd, attach, false)?;
+                show_popup(&cfg, &dir, &open)?;
             }
             // The picker exits next, which closes its split under the popup.
             return Ok(());
         } else {
+            // Never another Floax view, such as the workspace's shell
+            // while this opens one of its presets.
             let target = panes
-                .first()
+                .iter()
+                .find(|pane| pane_preset(pane, &dir).is_none())
                 .ok_or_else(|| io_err("Workspace has no target pane"))?;
-            open_floating(text(target, "pane_id")?, &fresh.cwd, &dir, attach)?
+            open_floating(text(target, "pane_id")?, &dir, &open)?
         }
     };
     if picker_in_popup {
@@ -1063,13 +1411,25 @@ pub fn finish_navigation(target: &str) -> io::Result<()> {
 }
 
 /// Opens `workspace`'s popup from a picker in a popup, which `open_popup`
-/// closes to free Herdr's popup slot. `attach` is empty for the root session.
-pub fn finish_popup_navigation(workspace: &str, cwd: &str, attach: &str) -> io::Result<()> {
+/// closes to free Herdr's popup slot. `attach` is empty for the root
+/// session, `preset` for the shell.
+pub fn finish_popup_navigation(
+    workspace: &str,
+    cwd: &str,
+    attach: &str,
+    preset: &str,
+) -> io::Result<()> {
     let dir = state_dir()?;
     // A popup shows only in the workspace active when it opened.
     let result = api(&["workspace", "focus", workspace]).and_then(|_| {
-        let attach = (!attach.is_empty()).then_some(attach);
-        show_popup(&Config::load(), &dir, workspace, cwd, attach, false)
+        let open = Open {
+            workspace,
+            preset,
+            cwd,
+            attach: (!attach.is_empty()).then_some(attach),
+            ..Open::default()
+        };
+        show_popup(&Config::load(), &dir, &open)
     });
     if let Err(error) = &result {
         // The picker shows the error while it is still open; after it
@@ -1080,6 +1440,111 @@ pub fn finish_popup_navigation(workspace: &str, cwd: &str, attach: &str) -> io::
         }
     }
     result
+}
+
+/// Ends `instance`'s session with everything running in it, or only
+/// `window` of it.
+fn end_session(dir: &Path, instance: &Instance, window: Option<&Window>) -> io::Result<()> {
+    if let Some(window) = window {
+        return tmux(&["kill-window", "-t", &window.window_id])
+            .map(drop)
+            .ok_or_else(|| io_err("Window has closed. Press r to refresh."));
+    }
+    if instance.backend == "tmux" {
+        // Sessions created from inside it go with it. Either may already
+        // be gone.
+        let mut children: Vec<&str> = instance
+            .windows
+            .iter()
+            .filter(|w| w.session_name != instance.session)
+            .map(|w| w.session_id.as_str())
+            .collect();
+        children.dedup();
+        for session in children {
+            tmux(&["kill-session", "-t", session]);
+        }
+        tmux(&["kill-session", "-t", &format!("={}", instance.session)]);
+        return Ok(());
+    }
+    let this = slot(&instance.workspace_id, &instance.preset);
+    let path = dir.join(format!("session-{}.json", key(&this)));
+    // Whether the supervisor still runs. Its lock shows the recorded
+    // process is still its shell, not a reused process ID.
+    let signal = |signal: i32| -> io::Result<bool> {
+        match read_record::<Record>(&path)? {
+            Some((record, true)) if record.pid > 0 => {
+                // SAFETY: kill only sends a signal.
+                unsafe { libc::kill(record.pid, signal) };
+                Ok(true)
+            }
+            Some((_, true)) => Err(io_err(
+                "This session was started by an older Floax. Exit its shell to end it.",
+            )),
+            _ => Ok(false),
+        }
+    };
+    // A hangup, as when its terminal closes: the shell ends its jobs.
+    if !signal(libc::SIGHUP)? {
+        return Ok(());
+    }
+    for _ in 0..20 {
+        std::thread::sleep(Duration::from_millis(50));
+        if !matches!(read_record::<Record>(&path)?, Some((_, true))) {
+            return Ok(());
+        }
+    }
+    signal(libc::SIGKILL).map(drop)
+}
+
+/// The picker's kill: ends the selected session or window, then returns the
+/// inventory without it.
+fn kill(instance: &Instance, window: Option<&Window>) -> io::Result<Vec<Instance>> {
+    let find = |list: &[Instance]| {
+        list.iter()
+            .find(|i| i.workspace_id == instance.workspace_id && i.preset == instance.preset)
+            .cloned()
+    };
+    // Refresh before acting: the selection may have exited or changed.
+    let fresh = find(&load_inventory()?)
+        .ok_or_else(|| io_err("Session has exited. Press r to refresh."))?;
+    let window = window
+        .map(|w| {
+            fresh
+                .windows
+                .iter()
+                .find(|f| f.window_id == w.window_id)
+                .ok_or_else(|| io_err("Window has closed. Press r to refresh."))
+        })
+        .transpose()?;
+    end_session(&state_dir()?, &fresh, window)?;
+    // The shell takes a moment to go.
+    let mut list = load_inventory()?;
+    for _ in 0..20 {
+        let alive = find(&list).is_some_and(|i| {
+            window.is_none_or(|w| i.windows.iter().any(|f| f.window_id == w.window_id))
+        });
+        if !alive {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+        list = load_inventory()?;
+    }
+    Ok(list)
+}
+
+/// The question the picker asks before `kill`.
+fn kill_prompt(instance: &Instance, window: Option<&Window>) -> String {
+    let what = match window {
+        Some(w) => format!("window {} {}", w.index, w.name),
+        None if instance.preset.is_empty() => {
+            format!("{}'s floating shell", instance.workspace_label)
+        }
+        None => format!(
+            "{}'s preset {} ({})",
+            instance.workspace_label, instance.preset, instance.command
+        ),
+    };
+    format!("End {what} and everything running in it? y ends it · any other key cancels")
 }
 
 fn clean(text: &str) -> String {
@@ -1130,9 +1595,12 @@ fn draw_picker(
     state: &mut ListState,
     message: &str,
     framed: bool,
+    confirming: bool,
 ) {
     let area = frame.area();
-    let title = if message.is_empty() {
+    let title = if confirming {
+        " Floax · end session? ".into()
+    } else if message.is_empty() {
         format!(" Floax · {} running sessions ", instances.len())
     } else {
         " Floax · refresh needed ".into()
@@ -1143,7 +1611,7 @@ fn draw_picker(
         Block::bordered()
     }
     .title(title)
-    .title_bottom(" ↑↓/jk select · Enter jump/reattach · r refresh · Esc close ");
+    .title_bottom(" ↑↓/jk select · Enter jump/reattach · x end · r refresh · Esc close ");
     let inner = block.inner(area);
     frame.render_widget(block, area);
     let [list, status] = Layout::vertical([Constraint::Min(0), Constraint::Length(2)]).areas(inner);
@@ -1166,9 +1634,14 @@ fn draw_picker(
             } else {
                 format!(" · {} windows", i.windows.len())
             };
+            let preset = if i.preset.is_empty() {
+                String::new()
+            } else {
+                format!(" · preset {}: {}", clean(&i.preset), clean(&i.command))
+            };
             ListItem::new(vec![
                 Line::from(format!(
-                    "{} [{}] · {status} · {}{windows}",
+                    "{} [{}]{preset} · {status} · {}{windows}",
                     clean(&i.workspace_label),
                     clean(&i.workspace_id),
                     clean(&i.backend)
@@ -1212,7 +1685,7 @@ pub fn picker() -> io::Result<()> {
     // shows its session as detached.
     // A popup that closes before drawing shows nothing, so use a toast.
     let _claim = in_popup
-        .then(|| claim_popup(origin.as_deref().unwrap_or_default(), true))
+        .then(|| claim_popup(origin.as_deref().unwrap_or_default(), "", true))
         .transpose()
         .inspect_err(|error| notify(&error.to_string()))?;
     // Outside a popup, Herdr handles the instances binding itself.
@@ -1227,6 +1700,8 @@ pub fn picker() -> io::Result<()> {
     let mut instances = initial.unwrap_or_default();
     let mut entries = rows(&instances);
     let mut state = ListState::default().with_selected((!entries.is_empty()).then_some(0));
+    // The row `x` was pressed on, until the next key answers.
+    let mut confirm: Option<usize> = None;
     ratatui::crossterm::terminal::enable_raw_mode()?;
     ratatui::crossterm::execute!(
         io::stdout(),
@@ -1235,7 +1710,16 @@ pub fn picker() -> io::Result<()> {
     let result = (|| -> io::Result<()> {
         let mut terminal = Terminal::new(CrosstermBackend::new(io::stdout()))?;
         loop {
-            terminal.draw(|f| draw_picker(f, &instances, &mut state, &message, in_popup))?;
+            terminal.draw(|f| {
+                draw_picker(
+                    f,
+                    &instances,
+                    &mut state,
+                    &message,
+                    in_popup,
+                    confirm.is_some(),
+                )
+            })?;
             let Event::Key(key) = event::read()? else {
                 continue;
             };
@@ -1249,6 +1733,24 @@ pub fn picker() -> io::Result<()> {
                 if keys.armed() {
                     continue;
                 }
+            }
+            if let Some(row) = confirm.take() {
+                message.clear();
+                if key.code == KeyCode::Char('y') {
+                    if let Some(&(n, child)) = entries.get(row) {
+                        let i = &instances[n];
+                        match kill(i, child.map(|c| &i.windows[c])) {
+                            Ok(fresh) => {
+                                instances = fresh;
+                                entries = rows(&instances);
+                                state
+                                    .select(entries.len().checked_sub(1).map(|last| row.min(last)));
+                            }
+                            Err(error) => message = error.to_string(),
+                        }
+                    }
+                }
+                continue;
             }
             match key.code {
                 KeyCode::Esc | KeyCode::Char('q') => break,
@@ -1270,6 +1772,16 @@ pub fn picker() -> io::Result<()> {
                     }
                     Err(error) => message = error.to_string(),
                 },
+                KeyCode::Char('x') => {
+                    if let Some((row, &(n, child))) = state
+                        .selected()
+                        .and_then(|row| Some((row, entries.get(row)?)))
+                    {
+                        let i = &instances[n];
+                        message = kill_prompt(i, child.map(|c| &i.windows[c]));
+                        confirm = Some(row);
+                    }
+                }
                 KeyCode::Enter => {
                     if let Some(&(n, child)) = state.selected().and_then(|n| entries.get(n)) {
                         let i = &instances[n];
@@ -1313,7 +1825,7 @@ mod tests {
         )
         .unwrap();
         let pane = json!({"pane_id":"w2:p3","terminal_id":"term3".repeat(4096),"workspace_id":"w2","label":"renamed"});
-        remember_pane(&pane, &dir).unwrap();
+        remember_pane(&pane, &dir, "").unwrap();
         let workspaces = vec![json!({"workspace_id":"w2","label":"API"})];
         let open = inventory(&dir, &workspaces, std::slice::from_ref(&pane), &[]).unwrap();
         assert_eq!(open.len(), 1);
@@ -1326,7 +1838,7 @@ mod tests {
             for _ in 0..2 {
                 scope.spawn(|| {
                     for _ in 0..200 {
-                        remember_pane(&pane, &dir).unwrap();
+                        remember_pane(&pane, &dir, "").unwrap();
                     }
                 });
             }
@@ -1349,7 +1861,7 @@ mod tests {
         // Another reader mid-check must not make a stale record look live.
         let other_reader = File::open(dir.join("popup.json")).unwrap();
         other_reader.try_lock_shared().unwrap();
-        assert_eq!(popup_workspace(&dir).unwrap(), None);
+        assert_eq!(popup_slot(&dir).unwrap(), None);
         drop(other_reader);
         let mut reused_id = pane;
         reused_id["terminal_id"] = json!("different");
@@ -1407,7 +1919,14 @@ mod tests {
         }
         std::env::set_var("HERDR_BIN_PATH", &bin);
         std::env::set_var("HERDR_SOCKET_PATH", &socket);
-        let open = || show_popup(&Config::default(), &dir, "w2", "/tmp", None, false);
+        let open = || {
+            let open = Open {
+                workspace: "w2",
+                cwd: "/tmp",
+                ..Open::default()
+            };
+            show_popup(&Config::default(), &dir, &open)
+        };
         let claim = || {
             let mut file = lock(&dir.join("popup.json")).unwrap();
             file.write_all(br#"{"workspace_id":"w1"}"#).unwrap();
@@ -1484,6 +2003,206 @@ mod tests {
             "HERDR_FLOAX_MODE",
         ] {
             std::env::remove_var(var);
+        }
+    }
+
+    #[test]
+    fn shell_comes_from_herdr_config_then_the_environment() {
+        let table = |text: &str| toml::from_str::<toml::Table>(text).unwrap();
+        let configured = table("[terminal]\ndefault_shell = \" ~/bin/fish \"\n");
+        assert_eq!(
+            resolve_shell(
+                Some(&configured),
+                Some("/bin/zsh".into()),
+                Some("/home/me/")
+            ),
+            "/home/me/bin/fish"
+        );
+        // Herdr's own default: empty means `$SHELL`, then `/bin/sh`.
+        let empty = table("[terminal]\ndefault_shell = \"\"\n");
+        assert_eq!(
+            resolve_shell(Some(&empty), Some("/bin/zsh".into()), None),
+            "/bin/zsh"
+        );
+        assert_eq!(resolve_shell(None, Some(String::new()), None), "/bin/sh");
+        assert_eq!(resolve_shell(Some(&table("")), None, None), "/bin/sh");
+    }
+
+    #[test]
+    fn follow_types_a_quoted_cd_only_when_the_directory_differs() {
+        let temp = tempfile::tempdir().unwrap();
+        let there = temp.path().join("it's here");
+        fs::create_dir(&there).unwrap();
+        let typed = format!(
+            " cd '{}'\r",
+            there.display().to_string().replace('\'', "'\\''")
+        );
+        assert_eq!(follow_keys(temp.path(), &there), Some(typed.into_bytes()));
+        // The same directory by another name.
+        assert_eq!(follow_keys(&there, &there.join("../it's here")), None);
+        assert_eq!(follow_keys(temp.path(), Path::new("relative")), None);
+        assert_eq!(
+            follow_keys(temp.path(), Path::new("/tmp/a\nrm -rf b")),
+            None,
+            "a path that would type a second command"
+        );
+        assert!(is_shell("-zsh", "/bin/sh"));
+        assert!(is_shell("nu", "/opt/homebrew/bin/nu"));
+        assert!(!is_shell("vim", "/bin/zsh"));
+        assert!(!is_shell("", ""));
+    }
+
+    #[test]
+    fn ending_a_session_hangs_up_its_shell() {
+        use std::os::unix::process::ExitStatusExt;
+
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().to_owned();
+        let path = dir.join(format!("session-{}.json", key("w1")));
+        let mut shell = Command::new("sleep").arg("30").spawn().unwrap();
+        let mut live = lock(&path).unwrap();
+        let record = format!(
+            r#"{{"workspace_id":"w1","cwd":"/a","backend":"dtach","pid":{}}}"#,
+            shell.id()
+        );
+        live.write_all(record.as_bytes()).unwrap();
+        let instance = inventory(&dir, &[], &[], &[]).unwrap().remove(0);
+        // The supervisor releases its lock when its shell exits.
+        let supervisor = std::thread::spawn(move || {
+            let status = shell.wait().unwrap();
+            drop(live);
+            status
+        });
+        end_session(&dir, &instance, None).unwrap();
+        assert_eq!(supervisor.join().unwrap().signal(), Some(libc::SIGHUP));
+        // Already gone: nothing to do.
+        end_session(&dir, &instance, None).unwrap();
+        // A session from before records had a process is left running.
+        let mut old = lock(&path).unwrap();
+        old.set_len(0).unwrap();
+        old.write_all(br#"{"workspace_id":"w1","cwd":"/a","backend":"dtach"}"#)
+            .unwrap();
+        let error = end_session(&dir, &instance, None).unwrap_err();
+        assert!(error.to_string().contains("older Floax"), "{error}");
+        assert!(kill_prompt(&instance, None).starts_with("End w1's floating shell"));
+    }
+
+    #[test]
+    fn a_preset_is_a_separate_session_of_its_workspace() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().to_owned();
+        assert_eq!(
+            (slot("w1", ""), slot("w1", "2")),
+            ("w1".into(), "w1#2".into())
+        );
+        assert_ne!(
+            session_name(&dir, &slot("w1", "")),
+            session_name(&dir, &slot("w1", "2"))
+        );
+        let mut shell = lock(&dir.join("session-a.json")).unwrap();
+        shell
+            .write_all(br#"{"workspace_id":"w1","cwd":"/a","backend":"dtach"}"#)
+            .unwrap();
+        let mut preset = lock(&dir.join("session-b.json")).unwrap();
+        preset
+            .write_all(
+                br#"{"workspace_id":"w1","cwd":"/a","backend":"dtach","preset":"2","command":"lazygit"}"#,
+            )
+            .unwrap();
+        // Each has its own split view; other panes are neither's.
+        let pane = |id: &str| json!({"pane_id": id, "terminal_id": format!("t-{id}"), "workspace_id": "w1"});
+        let (first, second) = (pane("w1:p2"), pane("w1:p3"));
+        remember_pane(&first, &dir, "").unwrap();
+        remember_pane(&second, &dir, "2").unwrap();
+        let panes = [pane("w1:p1"), first, second];
+        assert_eq!(pane_preset(&panes[0], &dir), None);
+        assert_eq!(floating_pane(&panes, &dir, "").unwrap()["pane_id"], "w1:p2");
+        assert_eq!(
+            floating_pane(&panes, &dir, "2").unwrap()["pane_id"],
+            "w1:p3"
+        );
+        assert!(floating_pane(&panes, &dir, "3").is_none());
+        let workspaces = [json!({"workspace_id":"w1","label":"API"})];
+        let found = inventory(&dir, &workspaces, &panes, &[]).unwrap();
+        let listed: Vec<_> = found
+            .iter()
+            .map(|i| (i.preset.as_str(), i.command.as_str(), i.pane_id.as_deref()))
+            .collect();
+        assert_eq!(
+            listed,
+            [("", "", Some("w1:p2")), ("2", "lazygit", Some("w1:p3"))],
+            "the shell first, then the preset"
+        );
+        // An open popup is one slot's, not the whole workspace's.
+        let mut popup = lock(&dir.join("popup.json")).unwrap();
+        popup
+            .write_all(br#"{"workspace_id":"w1","preset":"2"}"#)
+            .unwrap();
+        assert_eq!(popup_slot(&dir).unwrap().as_deref(), Some("w1#2"));
+        let found = inventory(&dir, &workspaces, &[], &[]).unwrap();
+        assert_eq!(
+            found.iter().map(|i| i.popup).collect::<Vec<_>>(),
+            [false, true]
+        );
+        assert!(kill_prompt(&found[1], None).starts_with("End API's preset 2 (lazygit)"));
+    }
+
+    #[test]
+    fn preset_toggle_opens_that_presets_popup_and_never_follows() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let _env = ENV.lock().unwrap_or_else(|e| e.into_inner());
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().to_owned();
+        // Fake Herdr: one workspace with one shell pane; opens are recorded.
+        let bin = dir.join("herdr");
+        fs::write(
+            &bin,
+            format!(
+                "#!/bin/sh\ncase \"$1 $2\" in\n\
+                 'pane current') echo '{{\"result\":{{\"pane\":{{\"pane_id\":\"w9:p1\",\"workspace_id\":\"w9\"}}}}}}' ;;\n\
+                 'pane list') echo '{{\"result\":{{\"panes\":[{{\"pane_id\":\"w9:p1\",\"focused\":true,\"cwd\":\"/tmp\"}}]}}}}' ;;\n\
+                 'plugin pane') echo \"$*\" >> '{}/opened'; echo '{{\"result\":{{\"type\":\"ok\"}}}}' ;;\n\
+                 *) echo '{{\"result\":{{\"type\":\"ok\"}}}}' ;;\n\
+                 esac\n",
+                dir.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&bin, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::write(dir.join("herdr.sock"), "").unwrap();
+        let vars = [
+            ("HERDR_BIN_PATH", bin.clone()),
+            ("HERDR_SOCKET_PATH", dir.join("herdr.sock")),
+            ("HERDR_PLUGIN_STATE_DIR", dir.clone()),
+            ("HERDR_WORKSPACE_ID", "w9".into()),
+            ("HERDR_FLOAX_MODE", "popup".into()),
+            ("HERDR_FLOAX_FOLLOW_CWD", "on".into()),
+            ("HERDR_FLOAX_PRESET_2", "lazygit".into()),
+        ];
+        for (name, value) in &vars {
+            std::env::set_var(name, value);
+        }
+        let unset = toggle("3").unwrap_err().to_string();
+        assert!(unset.contains("Add `preset_3 = <command>`"), "{unset}");
+        assert!(toggle("7").is_err(), "there are four presets");
+        assert!(!dir.join("opened").exists(), "nothing opens for those");
+        toggle("2").unwrap();
+        toggle("").unwrap();
+        let opened = fs::read_to_string(dir.join("opened")).unwrap();
+        let lines: Vec<_> = opened.lines().collect();
+        assert_eq!(lines.len(), 2, "{opened}");
+        for line in &lines {
+            assert!(line.contains("--entrypoint popup"), "{line}");
+            assert!(line.contains("HERDR_WORKSPACE_ID=w9"), "{line}");
+        }
+        assert!(lines[0].contains("HERDR_FLOAX_PRESET=2"), "{opened}");
+        assert!(!lines[1].contains("HERDR_FLOAX_PRESET"), "{opened}");
+        // Only the shell has a prompt for a `cd`.
+        assert!(!lines[0].contains("HERDR_FLOAX_FOLLOW"), "{opened}");
+        assert!(lines[1].contains("HERDR_FLOAX_FOLLOW=1"), "{opened}");
+        for (name, _) in &vars {
+            std::env::remove_var(name);
         }
     }
 
